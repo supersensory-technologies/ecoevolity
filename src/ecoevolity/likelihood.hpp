@@ -21,6 +21,7 @@
 #define ECOEVOLITY_LIKELIHOOD_HPP
 
 #include <algorithm>
+#include <map>
 #include <memory>
 
 #ifdef BUILD_WITH_THREADS
@@ -62,6 +63,23 @@ void compute_top_of_branch_partials(
         const double v,
         const double mutation_rate, 
         const double ploidy
+        );
+
+/**
+ * get_top_of_branch_partials() for every pattern's bottom partials on one
+ * branch, with identical results, solving patterns with the same allele
+ * count together (QMatrix::solve_lanes()).
+ */
+void get_top_of_branch_partials_for_patterns(
+        const std::vector<BiallelicPatternProbabilityMatrix>& bottom_partials,
+        const double population_size,
+        const double branch_length,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        QMatrixSolveCache& solve_cache,
+        std::vector<BiallelicPatternProbabilityMatrix>& top_partials
         );
 
 void merge_top_of_branch_partials(

@@ -259,6 +259,12 @@ class QMatrix : public AbstractMatrix {
         std::vector<Complex> block_e_;
         // Shared elimination factors, or nullptr to compute them in every solve
         QMatrixSolveCache * solve_cache_ = nullptr;
+        // Scratch for solve_lanes(), sized on first use like the above
+        std::vector<Complex> lanes_xn_;
+        std::vector<Complex> lanes_yn_;
+        std::vector<Complex> lanes_e_;
+        std::vector<Complex> lanes_block_y_;
+        std::vector<Complex> lanes_block_x_;
 
     public:
         QMatrix(unsigned int n, double u, double v, double population_size) {
@@ -746,14 +752,21 @@ class QMatrix : public AbstractMatrix {
         }
 
         /**
+         * Whether solves use cached factors: only the general (u > 0 and
+         * v > 0) central block does, and only within the cache's memory
+         * budget.
+         */
+        bool solves_use_cache() const {
+            return (this->solve_cache_ && (this->v_ != 0.0) && (this->u_ != 0.0) &&
+                    QMatrixSolveCache::fits_budget(this->n_));
+        }
+
+        /**
          * Index of the cache slot holding the factors for this offset,
          * computing them on first use, or -1 when solves are not cached.
-         * Only the general (u > 0 and v > 0) central block uses factors,
-         * and only within the cache's memory budget.
          */
         int get_solve_cache_slot(const Complex& offset) {
-            if ((! this->solve_cache_) || (this->v_ == 0.0) || (this->u_ == 0.0) ||
-                    (! QMatrixSolveCache::fits_budget(this->n_))) {
+            if (! this->solves_use_cache()) {
                 return -1;
             }
             QMatrixSolveCache & cache = *this->solve_cache_;
@@ -884,6 +897,149 @@ class QMatrix : public AbstractMatrix {
             }
             this->solve_central_block_factored(y, slot, n, x);
         }
+
+    public:
+        // Right-hand sides in a batched solve. Lanes are interleaved element
+        // by element: element i of lane p is at i * SOLVE_LANES + p.
+        static const unsigned int SOLVE_LANES = 4;
+
+        /**
+         * solve() for SOLVE_LANES right-hand sides at once. Each lane goes
+         * through exactly the statements of solve(), so gives exactly its
+         * result; interleaving the lanes only lets their independent
+         * divisions overlap instead of waiting on one another.
+         */
+        void solve_lanes(const std::vector<Complex>& y,
+                         const Complex& offset,
+                         std::vector<Complex>& x) {
+            const unsigned int L = SOLVE_LANES;
+            if ((this->n_ == 0) ||
+                    (x.size() != y.size()) ||
+                    (y.size() != (this->get_nrows() + 1) * L)) {
+                throw EcoevolityError("QMatrix.solve_lanes(): x & y must each hold SOLVE_LANES vectors of Q's dimension");
+            }
+            const unsigned int length = x.size() / L;
+            for (unsigned int i = 0; i < x.size(); ++i) {
+                x[i].re_ = 0;
+                x[i].im_ = 0;
+            }
+            if (this->lanes_xn_.size() != (this->n_ + 1) * L) {
+                this->lanes_xn_.assign((this->n_ + 1) * L, Complex());
+                this->lanes_yn_.assign((this->n_ + 1) * L, Complex());
+            }
+            std::vector<Complex> & xn = this->lanes_xn_;
+            std::vector<Complex> & yn = this->lanes_yn_;
+
+            unsigned int xptr = length - 1 - this->n_;
+            unsigned int yptr = length - 1 - this->n_;
+
+            for (unsigned int i = 0; i <= this->n_; ++i) {
+                for (unsigned int p = 0; p < L; ++p) {
+                    yn[i*L+p].re_ = y[(yptr+i)*L+p].re_;
+                    yn[i*L+p].im_ = y[(yptr+i)*L+p].im_;
+                }
+            }
+            const int slot = this->get_solve_cache_slot(offset);
+            this->solve_central_block_lanes(yn, offset, this->n_, slot, xn);
+            for (unsigned int i = 0; i <= this->n_; ++i) {
+                for (unsigned int p = 0; p < L; ++p) {
+                    x[(xptr+i)*L+p].re_ = xn[i*L+p].re_;
+                    x[(xptr+i)*L+p].im_ = xn[i*L+p].im_;
+                }
+            }
+
+            for (unsigned int n = this->n_-1; n >= 1; --n) {
+                xptr = xptr - (n+1);
+                // multiply_upper_block() for each lane
+                for (unsigned int r = 0; r <= n; ++r) {
+                    for (unsigned int p = 0; p < L; ++p) {
+                        yn[r*L+p].muladd((this->coalescence_rate_*(double)(n-r)*(n+1.0)/2.0), xn[r*L+p], (this->coalescence_rate_*(double)r*(n+1.0)/2.0), xn[(r+1)*L+p]);
+                    }
+                }
+                yptr = yptr - (n+1);
+                for (unsigned int r = 0; r <= n; ++r) {
+                    for (unsigned int p = 0; p < L; ++p) {
+                        yn[r*L+p].re_ = y[(yptr+r)*L+p].re_ - yn[r*L+p].re_;
+                        yn[r*L+p].im_ = y[(yptr+r)*L+p].im_ - yn[r*L+p].im_;
+                    }
+                }
+                this->solve_central_block_lanes(yn, offset, n, slot, xn);
+                for (unsigned int i = 0; i <= n; ++i) {
+                    for (unsigned int p = 0; p < L; ++p) {
+                        x[(xptr+i)*L+p].re_ = xn[i*L+p].re_;
+                        x[(xptr+i)*L+p].im_ = xn[i*L+p].im_;
+                    }
+                }
+            }
+        }
+
+    private:
+        void solve_central_block_lanes(
+                const std::vector<Complex>& y,
+                const Complex& offset,
+                unsigned int n,
+                int slot,
+                std::vector<Complex>& x) {
+            const unsigned int L = SOLVE_LANES;
+            if (slot < 0) {
+                // Uncached: each lane through solve_central_block() itself
+                if (this->lanes_block_y_.size() < n + 1) {
+                    this->lanes_block_y_.assign(this->n_ + 1, Complex());
+                    this->lanes_block_x_.assign(this->n_ + 1, Complex());
+                }
+                for (unsigned int p = 0; p < L; ++p) {
+                    for (unsigned int i = 0; i <= n; ++i) {
+                        this->lanes_block_y_[i] = y[i*L+p];
+                    }
+                    this->solve_central_block(
+                            this->lanes_block_y_,
+                            offset,
+                            n,
+                            this->u_,
+                            this->v_,
+                            this->coalescence_rate_,
+                            this->lanes_block_x_);
+                    for (unsigned int i = 0; i <= n; ++i) {
+                        x[i*L+p] = this->lanes_block_x_[i];
+                    }
+                }
+                return;
+            }
+            // solve_central_block_factored() for each lane
+            const unsigned int start = ((n * (n + 1)) / 2) - 1;
+            const Complex * d = &this->solve_cache_->pivots_[slot][start];
+            const Complex * m = &this->solve_cache_->multipliers_[slot][start];
+            const double v = this->v_;
+            if (this->lanes_e_.size() < (n + 1) * L) {
+                this->lanes_e_.assign((this->n_ + 1) * L, Complex());
+            }
+            Complex * e = this->lanes_e_.data();
+            Complex tmp[SOLVE_LANES];
+            for (unsigned int p = 0; p < L; ++p) {
+                e[p].re_ = y[p].re_;
+                e[p].im_ = y[p].im_;
+            }
+            for (unsigned int r = 1; r <= n; ++r) {
+                for (unsigned int p = 0; p < L; ++p) {
+                    tmp[p].mul(m[r], e[(r-1)*L+p]);
+                    e[r*L+p].re_ = y[r*L+p].re_ - tmp[p].re_;
+                    e[r*L+p].im_ = y[r*L+p].im_ - tmp[p].im_;
+                }
+            }
+            for (unsigned int p = 0; p < L; ++p) {
+                x[n*L+p].divide(e[n*L+p], d[n]);
+            }
+            for (unsigned int xr = n; xr >= 1; --xr) {
+                unsigned int r = xr - 1;
+                for (unsigned int p = 0; p < L; ++p) {
+                    tmp[p].re_ = (e[r*L+p].re_ - (double)(n-r)*v*x[(r+1)*L+p].re_);
+                    tmp[p].im_ = (e[r*L+p].im_ - (double)(n-r)*v*x[(r+1)*L+p].im_);
+                    x[r*L+p].divide(tmp[p], d[r]);
+                }
+            }
+        }
+
+    public:
 
         void check_mrr(double mrr_r, double mrr_i) const {
             if ((std::abs(mrr_r) < 1e-20) && (std::abs(mrr_i) < 1e-20)) {
@@ -1237,6 +1393,50 @@ class MatrixExponentiator {
             return this->expQTtx(Q, N, t, x);
         }
 
+        /**
+         * expQTtx() with a shared solve cache for several patterns with the
+         * same allele count N, solved QMatrix::SOLVE_LANES at a time. ys
+         * receives one matrix per input, in order, each exactly the result
+         * of expQTtx() for that input.
+         */
+        void expQTtx_patterns(
+                unsigned int N,
+                double u,
+                double v,
+                double population_size,
+                double t,
+                const std::vector<const BiallelicPatternProbabilityMatrix *>& xs,
+                QMatrixSolveCache& solve_cache,
+                std::vector<BiallelicPatternProbabilityMatrix>& ys) const {
+            const std::size_t expected_size = ((((std::size_t)N + 1) * ((std::size_t)N + 2)) / 2) - 1;
+            for (const BiallelicPatternProbabilityMatrix * x : xs) {
+                if ((N == 0) ||
+                        (! x) ||
+                        (x->get_allele_count() != N) ||
+                        (x->get_pattern_prob_matrix().size() != expected_size)) {
+                    throw EcoevolityError(
+                            "MatrixExponentiator.expQTtx_patterns(): every pattern must have N > 0 alleles and their probabilities");
+                }
+            }
+            solve_cache.prepare(u, v, population_size, t);
+            QMatrix Q = QMatrix(N, u, v, population_size, solve_cache);
+            ys.clear();
+            // Interleaving pays only when lanes share cached factors and more
+            // than one lane is real; otherwise each pattern goes through
+            // expQTtx() on its own rather than padding the lanes.
+            const unsigned int L = QMatrix::SOLVE_LANES;
+            for (unsigned int first = 0; first < xs.size(); first += L) {
+                const unsigned int lanes = std::min(L, (unsigned int)xs.size() - first);
+                if ((lanes == 1) || (! Q.solves_use_cache())) {
+                    for (unsigned int p = 0; p < lanes; ++p) {
+                        ys.push_back(this->expQTtx(Q, N, t, *xs[first + p]));
+                    }
+                    continue;
+                }
+                this->expQTtx_lanes(Q, N, t, &xs[first], lanes, ys);
+            }
+        }
+
     private:
         BiallelicPatternProbabilityMatrix expQTtx(
                 QMatrix& Q,
@@ -1257,6 +1457,69 @@ class MatrixExponentiator {
 
             BiallelicPatternProbabilityMatrix y = BiallelicPatternProbabilityMatrix(N, y0);
             return y;
+        }
+
+        // cf_expmvCOMPLEX() and expQTtx() for up to SOLVE_LANES inputs at
+        // once, statement for statement per lane. Unused lanes repeat the
+        // first input and their results are dropped.
+        void expQTtx_lanes(
+                QMatrix& Q,
+                unsigned int N,
+                double t,
+                const BiallelicPatternProbabilityMatrix * const * xs,
+                unsigned int lanes,
+                std::vector<BiallelicPatternProbabilityMatrix>& ys) const {
+            const unsigned int L = QMatrix::SOLVE_LANES;
+            if (t == 0) {
+                for (unsigned int p = 0; p < lanes; ++p) {
+                    ys.push_back(this->expQTtx(Q, N, t, *xs[p]));
+                }
+                return;
+            }
+            const unsigned int n = xs[0]->get_pattern_prob_matrix().size() + 1;
+            std::vector<Complex> xc (n * L, Complex());
+            std::vector<Complex> wc (n * L, Complex());
+            std::vector<Complex> vc (n * L, Complex());
+
+            for (unsigned int p = 0; p < L; ++p) {
+                // expQTtx_patterns() has checked every input's size
+                const BiallelicPatternProbabilityMatrix & x = *xs[(p < lanes) ? p : 0];
+                const std::vector<double> & probs = x.get_pattern_prob_matrix();
+                for (unsigned int i = 1; i < n; ++i) {
+                    wc[i*L+p] = Complex(probs[i-1], 0.0);
+                }
+            }
+
+            unsigned int steps = 1;
+            double stepsize = t/(double)steps;
+
+            for (unsigned int k = 0; k < steps; ++k) {
+
+                for (unsigned int i = L; i < n * L; ++i) {
+                    vc[i].re_ = wc[i].re_ / stepsize;
+                    vc[i].im_ = wc[i].im_ / stepsize;
+                    wc[i].re_ = 0.0;
+                    wc[i].im_ = 0.0;
+                }
+
+                for (unsigned int i = 0; i < this->CF_DEG_; ++i) {
+                    Complex offset = Complex(-this->zi_real_.at(i) / stepsize, -this->zi_imag_.at(i) / stepsize);
+                    Q.solve_lanes(vc, offset, xc);
+                    Complex c_i = Complex(this->ci_real_.at(i), this->ci_imag_.at(i));
+
+                    for (unsigned int j = L; j < n * L; ++j) {
+                        wc[j].muladd(c_i, xc[j]);
+                    }
+                }
+            }
+
+            for (unsigned int p = 0; p < lanes; ++p) {
+                std::vector<double> y0 (n - 1, 0.0);
+                for (unsigned int i = 0; i < y0.size(); ++i) {
+                    y0[i] = wc[(i+1)*L+p].re_;
+                }
+                ys.push_back(BiallelicPatternProbabilityMatrix(N, y0));
+            }
         }
 
 };

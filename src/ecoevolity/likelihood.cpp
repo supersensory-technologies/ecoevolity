@@ -117,6 +117,54 @@ void compute_top_of_branch_partials(
             node.get_solve_cache()));
 }
 
+void get_top_of_branch_partials_for_patterns(
+        const std::vector<BiallelicPatternProbabilityMatrix>& bottom_partials,
+        const double population_size,
+        const double branch_length,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        QMatrixSolveCache& solve_cache,
+        std::vector<BiallelicPatternProbabilityMatrix>& top_partials
+        ) {
+    top_partials.clear();
+    top_partials.resize(bottom_partials.size());
+    // Patterns with the same allele count share Q, so they are solved
+    // together; with missing data a branch has several counts.
+    std::map<unsigned int, std::vector<unsigned int> > patterns_by_allele_count;
+    for (unsigned int p = 0; p < bottom_partials.size(); ++p) {
+        const unsigned int n = bottom_partials.at(p).get_allele_count();
+        if (n == 0) {
+            top_partials.at(p).copy(bottom_partials.at(p));
+            continue;
+        }
+        patterns_by_allele_count[n].push_back(p);
+    }
+    double theta = 2 * ploidy * population_size * mutation_rate;
+    double length = branch_length * mutation_rate;
+    std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+    std::vector<BiallelicPatternProbabilityMatrix> outputs;
+    for (auto & group : patterns_by_allele_count) {
+        inputs.clear();
+        for (unsigned int p : group.second) {
+            inputs.push_back(&bottom_partials.at(p));
+        }
+        matrix_exponentiator.expQTtx_patterns(
+                group.first,
+                u,
+                v,
+                theta,
+                length,
+                inputs,
+                solve_cache,
+                outputs);
+        for (unsigned int i = 0; i < group.second.size(); ++i) {
+            top_partials.at(group.second.at(i)).copy(outputs.at(i));
+        }
+    }
+}
+
 void merge_top_of_branch_partials(
         const unsigned int allele_count_child1,
         const unsigned int allele_count_child2,
@@ -594,31 +642,11 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
             PopulationNode& node = *nodes.at(position).node;
             const std::vector<unsigned int>& children = nodes.at(position).children;
             const bool is_root = (position == root_position);
-            std::vector<BiallelicPatternProbabilityMatrix> node_top_partials;
-            if (! is_root) {
-                node_top_partials.reserve(number_of_patterns);
-            }
+            std::vector<BiallelicPatternProbabilityMatrix> node_bottom_partials(number_of_patterns);
             for (unsigned int p = 0; p < number_of_patterns; ++p) {
                 const unsigned int pattern_idx = tile_start + p;
-                if (is_root) {
-                    if (node.is_leaf()) {
-                        root_bottom_partials.push_back(get_leaf_partials(
-                                red_allele_count_matrix.at(pattern_idx).at(node.get_index()),
-                                allele_count_matrix.at(pattern_idx).at(node.get_index()),
-                                markers_are_dominant));
-                    }
-                    else {
-                        child_top_partials.clear();
-                        for (unsigned int child : children) {
-                            child_top_partials.push_back(&top_partials.at(child).at(p));
-                        }
-                        root_bottom_partials.push_back(merge_child_partials(child_top_partials));
-                    }
-                    continue;
-                }
-                BiallelicPatternProbabilityMatrix bottom_partials;
                 if (node.is_leaf()) {
-                    bottom_partials.copy(get_leaf_partials(
+                    node_bottom_partials.at(p).copy(get_leaf_partials(
                             red_allele_count_matrix.at(pattern_idx).at(node.get_index()),
                             allele_count_matrix.at(pattern_idx).at(node.get_index()),
                             markers_are_dominant));
@@ -628,19 +656,26 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
                     for (unsigned int child : children) {
                         child_top_partials.push_back(&top_partials.at(child).at(p));
                     }
-                    bottom_partials.copy(merge_child_partials(child_top_partials));
+                    node_bottom_partials.at(p).copy(merge_child_partials(child_top_partials));
                 }
-                node_top_partials.push_back(get_top_of_branch_partials(
-                        bottom_partials,
+            }
+            std::vector<BiallelicPatternProbabilityMatrix> node_top_partials;
+            if (is_root) {
+                root_bottom_partials.swap(node_bottom_partials);
+            }
+            else {
+                get_top_of_branch_partials_for_patterns(
+                        node_bottom_partials,
                         node.get_population_size(),
                         node.get_length(),
                         u,
                         v,
                         mutation_rate,
                         ploidy,
-                        node.get_solve_cache()));
-                if (is_last_tile && (p + 1 == number_of_patterns)) {
-                    last_bottom_partials.at(position).copy(bottom_partials);
+                        node.get_solve_cache(),
+                        node_top_partials);
+                if (is_last_tile) {
+                    last_bottom_partials.at(position).copy(node_bottom_partials.back());
                     last_top_partials.at(position).copy(node_top_partials.back());
                 }
             }

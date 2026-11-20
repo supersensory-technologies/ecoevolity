@@ -323,3 +323,70 @@ TEST_CASE("Testing expQTtx with a shared solve cache matches without",
         }
     }
 }
+
+TEST_CASE("Testing expQTtx_patterns matches expQTtx for each pattern",
+        "[MatrixExponentiator]") {
+
+    SECTION("Testing full and partial lane groups, uncached solves and zero time") {
+        const MatrixExponentiator exponentiator;
+        // allele count, u, v, time: cached; u of 0 and a count over the
+        // memory budget (72) solve uncached; zero time skips the solve
+        const unsigned int ns[] =   {5,   9,   5,   80,  5};
+        const double us[] =         {1.0, 0.8, 0.0, 1.0, 1.0};
+        const double vs[] =         {1.0, 1.4, 1.0, 1.0, 1.0};
+        const double times[] =      {0.1, 0.2, 0.1, 0.1, 0.0};
+
+        for (unsigned int c = 0; c < 5; ++c) {
+            const unsigned int n = ns[c];
+            // 1 to 9 patterns: one partial group, exactly one group, and
+            // full groups followed by a partial one
+            for (unsigned int number_of_patterns = 1; number_of_patterns <= 9; ++number_of_patterns) {
+                std::vector<BiallelicPatternProbabilityMatrix> xs;
+                for (unsigned int p = 0; p < number_of_patterns; ++p) {
+                    std::vector<double> probs;
+                    for (unsigned int j = 0; j < (((n + 1) * (n + 2)) / 2) - 1; ++j) {
+                        probs.push_back((double)((j * 7 + p * 3 + c) % 11) / 11.0);
+                    }
+                    xs.push_back(BiallelicPatternProbabilityMatrix(n, probs));
+                }
+                std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+                for (auto & x : xs) {
+                    inputs.push_back(&x);
+                }
+                QMatrixSolveCache cache;
+                std::vector<BiallelicPatternProbabilityMatrix> ys;
+                exponentiator.expQTtx_patterns(n, us[c], vs[c], 0.01, times[c], inputs, cache, ys);
+                REQUIRE(ys.size() == xs.size());
+                for (unsigned int p = 0; p < xs.size(); ++p) {
+                    const std::vector<double> expected = exponentiator.expQTtx(
+                            n, us[c], vs[c], 0.01, times[c], xs.at(p)).get_pattern_prob_matrix();
+                    const std::vector<double> & got = ys.at(p).get_pattern_prob_matrix();
+                    REQUIRE(ys.at(p).get_allele_count() == n);
+                    REQUIRE(got.size() == expected.size());
+                    REQUIRE(std::memcmp(got.data(), expected.data(), got.size() * sizeof(double)) == 0);
+                }
+            }
+        }
+    }
+
+    SECTION("Testing inputs that do not fit the batch are rejected") {
+        const MatrixExponentiator exponentiator;
+        QMatrixSolveCache cache;
+        std::vector<BiallelicPatternProbabilityMatrix> ys;
+        const BiallelicPatternProbabilityMatrix three(3, std::vector<double>(9, 0.1));
+        const BiallelicPatternProbabilityMatrix four(4, std::vector<double>(14, 0.1));
+        std::vector<const BiallelicPatternProbabilityMatrix *> mixed = {&three, &four};
+        REQUIRE_THROWS_AS(
+                exponentiator.expQTtx_patterns(3, 1.0, 1.0, 0.01, 0.1, mixed, cache, ys),
+                EcoevolityError);
+        std::vector<const BiallelicPatternProbabilityMatrix *> missing = {&three, nullptr};
+        REQUIRE_THROWS_AS(
+                exponentiator.expQTtx_patterns(3, 1.0, 1.0, 0.01, 0.1, missing, cache, ys),
+                EcoevolityError);
+
+        QMatrix q(3, 1.0, 1.0, 0.01);
+        std::vector<Complex> y((9 + 1) * QMatrix::SOLVE_LANES - 1, Complex());
+        std::vector<Complex> x(y.size(), Complex());
+        REQUIRE_THROWS_AS(q.solve_lanes(y, Complex(1.0, 1.0), x), EcoevolityError);
+    }
+}
