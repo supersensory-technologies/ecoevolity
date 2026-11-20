@@ -89,3 +89,108 @@ TEST_CASE("Testing the likelihood node by node matches pattern by pattern",
         }
     }
 }
+
+namespace {
+
+void collect_partials(const PopulationNode& node,
+        std::vector<BiallelicPatternProbabilityMatrix>& partials) {
+    partials.push_back(node.get_bottom_pattern_probs());
+    partials.push_back(node.get_top_pattern_probs());
+    for (unsigned int i = 0; i < node.get_number_of_children(); ++i) {
+        collect_partials(*node.get_child(i), partials);
+    }
+}
+
+} // namespace
+
+TEST_CASE("Testing the likelihood with cached branch partials matches without",
+        "[likelihood]") {
+
+    SECTION("Testing reuse through branch, size, order, topology, rate and data changes") {
+        const std::vector< std::vector<unsigned int> > allele_counts = {
+            {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2};
+        // One tile, three patterns per tile; a roomy cache, one small
+        // enough to evict within a calculation, and one too small for any
+        // entry
+        const std::size_t tile_budgets[] = {LIKELIHOOD_TILE_BUDGET_BYTES, 3 * 66 * sizeof(double)};
+        const std::size_t cache_budgets[] = {LIKELIHOOD_CACHE_BUDGET_BYTES, 4096, 1};
+
+        for (std::size_t tile_budget : tile_budgets) {
+            for (std::size_t cache_budget : cache_budgets) {
+                std::vector< std::vector<unsigned int> > red_allele_counts = {
+                    {1, 0, 2, 1}, {0, 2, 1, 0}, {3, 0, 0, 0}, {0, 0, 2, 0}, {0, 1, 0, 1}, {2, 2, 0, 0}};
+                std::shared_ptr<PopulationNode> root = build_tree();
+                std::shared_ptr<PopulationNode> a = root->get_child(0);
+                std::shared_ptr<PopulationNode> leaf2 = root->get_child(1);
+                BranchPartialsCache cache;
+                double u = 1.0;
+                double v = 1.0;
+
+                // Each step changes the tree, then the cached result and
+                // final partials must match the uncached pattern-by-pattern
+                // result on the same tree.
+                for (unsigned int step = 0; step < 10; ++step) {
+                    if (step == 2) {
+                        leaf2->set_population_size(0.0045);
+                    }
+                    else if (step == 3) {
+                        a->set_height(0.12);
+                    }
+                    else if (step == 4) {
+                        // child order: (a, leaf 2, u) -> (leaf 2, u, a)
+                        root->remove_child(a);
+                        root->add_child(a);
+                    }
+                    else if (step == 5) {
+                        // topology: leaf 2 moves under a
+                        root->remove_child(leaf2);
+                        a->add_child(leaf2);
+                        root->resize_all();
+                    }
+                    else if (step == 6) {
+                        // and back
+                        a->remove_child(leaf2);
+                        root->add_child(leaf2);
+                        root->resize_all();
+                    }
+                    else if (step == 7) {
+                        u = 0.8;
+                        v = 1.4;
+                    }
+                    else if (step == 8) {
+                        // data edited in place, same rows and sizes (as
+                        // folding a pattern does)
+                        red_allele_counts.at(0) = {2, 2, 2, 0};
+                    }
+                    const double expected = get_log_likelihood_for_pattern_range(
+                            *root, red_allele_counts, allele_counts, weights,
+                            0, 6, u, v, 1.0, 2.0, false);
+                    std::vector<BiallelicPatternProbabilityMatrix> expected_partials;
+                    collect_partials(*root, expected_partials);
+
+                    const double got = get_log_likelihood_for_pattern_range_by_node(
+                            *root, red_allele_counts, allele_counts, weights,
+                            0, 6, u, v, 1.0, 2.0, false,
+                            tile_budget, &cache, cache_budget);
+                    std::vector<BiallelicPatternProbabilityMatrix> got_partials;
+                    collect_partials(*root, got_partials);
+
+                    REQUIRE(same_bits(got, expected));
+                    REQUIRE(got_partials.size() == expected_partials.size());
+                    for (unsigned int i = 0; i < got_partials.size(); ++i) {
+                        REQUIRE(got_partials.at(i).get_allele_count() == expected_partials.at(i).get_allele_count());
+                        REQUIRE(got_partials.at(i).get_pattern_prob_matrix() == expected_partials.at(i).get_pattern_prob_matrix());
+                    }
+                    REQUIRE(cache.get_bytes() <= cache_budget);
+                    if (cache_budget == 1) {
+                        REQUIRE(cache.get_number_of_entries() == 0);
+                    }
+                    else {
+                        REQUIRE(cache.get_number_of_entries() > 0);
+                    }
+                }
+            }
+        }
+    }
+}

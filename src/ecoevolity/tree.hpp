@@ -62,6 +62,11 @@ class BasePopulationTree : public BaseTree<PopulationNode> {
         std::vector< std::vector<unsigned int> > unique_allele_counts_;
         std::vector<unsigned int> unique_allele_count_weights_;
 
+        // Branch partials kept between likelihood calculations, one cache
+        // per worker; each checks the data it was filled from, and copies of
+        // the tree start with empty caches.
+        std::vector<BranchPartialsCache> branch_partials_caches_;
+
         // methods
         void process_and_vet_initialized_data(
                 bool strict_on_constant_sites = false,
