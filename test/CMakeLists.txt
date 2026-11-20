@@ -16,6 +16,7 @@ else()
         "${TEST_DIR}/test_data.cpp"
         "${TEST_DIR}/test_general_tree_settings.cpp"
         "${TEST_DIR}/test_math_util.cpp"
+        "${TEST_DIR}/test_likelihood.cpp"
         "${TEST_DIR}/test_matrix.cpp"
         # "${TEST_DIR}/test_parameter.cpp"
         "${TEST_DIR}/test_path.cpp"
