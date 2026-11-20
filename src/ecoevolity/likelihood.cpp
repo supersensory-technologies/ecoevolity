@@ -503,8 +503,11 @@ double get_log_likelihood(
     }
     const unsigned int batch_size = npatterns / nthreads;
     unsigned int start_idx = 0;
-    std::vector< std::future<double> > threads(nthreads - 1);
+    // Clones are declared first so they outlive the futures: if anything
+    // below throws, the futures' destructors wait for the workers before
+    // the clones they use are freed.
     std::vector< std::shared_ptr<PopulationNode> > root_clones(nthreads - 1);
+    std::vector< std::future<double> > threads(nthreads - 1);
 
     // Launch nthreads - 1 threads
     for (unsigned int i = 0; i < (nthreads - 1); ++i) {
