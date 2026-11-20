@@ -84,7 +84,8 @@ void compute_top_of_branch_partials(
             v,
             theta,
             length,
-            node.get_bottom_pattern_probs());
+            node.get_bottom_pattern_probs(),
+            node.get_solve_cache());
     // Get average probs after outer for loop finishes, and copy
     // the final average probs to the top patterns
     node.copy_top_pattern_probs(m);
