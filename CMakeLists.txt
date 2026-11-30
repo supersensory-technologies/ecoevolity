@@ -110,6 +110,12 @@ if (${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU" OR ${CMAKE_CXX_COMPILER_ID} STREQUAL
         # set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libc++")
         set(CMAKE_CXX_FLAGS "-std=c++11 -pedantic -Wall -Wno-unused")
     endif()
+    # Never fuse a multiply and an add into one FMA: results stay bit-identical
+    # across compilers, targets (-march with FMA, arm64) and vectorised code,
+    # which checkpoint resume (the recomputed lnL must equal the saved one) and
+    # the byte-identical log checks rely on. Clang contracts within an
+    # expression by default; GCC contracts freely once the target has FMA.
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=off")
     set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g3")
     set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELEASE} -g")
