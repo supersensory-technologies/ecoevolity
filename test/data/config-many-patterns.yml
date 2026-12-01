@@ -1,9 +1,9 @@
 ---
 # Generalized-tree-space analysis of a data set with many patterns, missing
 # data and up to 48 alleles, so that threaded runs give every thread patterns
-# of its own. Used to check that the logs of phycoeval do not change (see
-# dev-tools/compare-logs.sh). All operators are used, and the tunable ones
-# auto-optimize their tuning parameters.
+# of its own (config-checkpoint-resume.yml has too few). Used to test
+# checkpointing, resuming and threading of phycoeval. All operators are used,
+# and the tunable ones auto-optimize their tuning parameters.
 data:
     ploidy: 2
     constant_sites_removed: false
