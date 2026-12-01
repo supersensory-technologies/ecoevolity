@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <vector>
 
 #ifdef BUILD_WITH_THREADS
 #include <future>
@@ -32,11 +33,28 @@
 #include "error.hpp"
 #include "assert.hpp"
 
+BiallelicPatternProbabilityMatrix get_leaf_partials(
+        const unsigned int red_allele_count,
+        const unsigned int allele_count,
+        const bool markers_are_dominant
+        );
+
 void compute_leaf_partials(
         PopulationNode& node,
         const unsigned int red_allele_count,
         const unsigned int allele_count,
         const bool markers_are_dominant
+        );
+
+BiallelicPatternProbabilityMatrix get_top_of_branch_partials(
+        const BiallelicPatternProbabilityMatrix& bottom_partials,
+        const double population_size,
+        const double branch_length,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        QMatrixSolveCache& solve_cache
         );
 
 void compute_top_of_branch_partials(
@@ -61,6 +79,9 @@ void merge_top_of_branch_partials(
 // another build or CPU would agree.
 std::string get_arithmetic_fingerprint();
 
+BiallelicPatternProbabilityMatrix merge_child_partials(
+        const std::vector<const BiallelicPatternProbabilityMatrix *>& child_top_partials);
+
 void compute_internal_partials(
         PopulationNode& node);
 
@@ -76,7 +97,25 @@ void compute_pattern_partials(
         );
 
 std::vector< std::vector<double> > compute_root_probabilities(
+        const unsigned int N,
+        const double population_size,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy
+        );
+
+std::vector< std::vector<double> > compute_root_probabilities(
         const PopulationNode& root,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy
+        );
+
+double compute_root_likelihood(
+        const BiallelicPatternProbabilityMatrix& root_bottom_partials,
+        const double root_population_size,
         const double u,
         const double v,
         const double mutation_rate,
@@ -127,6 +166,35 @@ double get_log_likelihood_for_pattern_range(
         const double mutation_rate,
         const double ploidy,
         const bool markers_are_dominant
+        );
+
+// Memory budget for the partials of one tile of patterns at the largest
+// allele count; get_log_likelihood_for_pattern_range_by_node() takes the
+// patterns through the tree a tile at a time.
+const std::size_t LIKELIHOOD_TILE_BUDGET_BYTES = 16 << 20;
+
+/**
+ * Same result as get_log_likelihood_for_pattern_range(), computed node by
+ * node: every pattern of a tile has its partials for a node computed
+ * together, so each branch's work for those patterns runs back to back.
+ *
+ * The nodes' own partials are left untouched: the partials of a tile live in
+ * local vectors, and nothing reads a node's partials after a likelihood
+ * calculation.
+ */
+double get_log_likelihood_for_pattern_range_by_node(
+        PopulationNode& root,
+        const std::vector< std::vector<unsigned int> >& red_allele_count_matrix,
+        const std::vector< std::vector<unsigned int> >& allele_count_matrix,
+        const std::vector<unsigned int>& pattern_weights,
+        const unsigned int start_index,
+        const unsigned int stop_index,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        const bool markers_are_dominant,
+        const std::size_t tile_budget_bytes = LIKELIHOOD_TILE_BUDGET_BYTES
         );
 
 double get_log_likelihood(
