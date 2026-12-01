@@ -31,12 +31,12 @@
  * one used when none is given). Every kernel does for every pattern the
  * operations of the scalar path (the same IEEE operations in the same order
  * for every element; no reciprocals), so they differ only in speed when
- * nothing is fused: in a build with -ffp-contract=off, and on x86-64 in the
- * default build (no FMA in the baseline instruction set). solve_kernels.cpp is
- * always compiled unfused on x86-64, but the scalar path is not, so with an
- * FMA-enabling -march it can differ from the kernels. A default arm64 build
- * lets the compiler fuse a multiply and an add (see solve_kernels.cpp), which
- * changes the last bits, and the kernels can differ from the scalar path.
+ * nothing is fused: on x86-64 in every build, because solve_kernels.cpp and
+ * likelihood.cpp (which holds the scalar path) are always compiled with
+ * -ffp-contract=off there, and elsewhere in a build with -ffp-contract=off. A
+ * default arm64 build lets the compiler fuse a multiply and an add (see
+ * solve_kernels.cpp), which changes the last bits, and the kernels can differ
+ * from the scalar path.
  */
 
 // Poles solved per matrix exponential (the other six are their conjugates),

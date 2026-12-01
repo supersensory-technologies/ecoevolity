@@ -26,6 +26,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 #ifdef BUILD_WITH_THREADS
@@ -36,6 +37,7 @@
 #include "matrix.hpp"
 #include "error.hpp"
 #include "assert.hpp"
+#include "kernel_dispatch.hpp"
 
 BiallelicPatternProbabilityMatrix get_leaf_partials(
         const unsigned int red_allele_count,
@@ -86,13 +88,24 @@ void get_top_of_branch_partials_for_patterns(
         std::vector<BiallelicPatternProbabilityMatrix>& top_partials
         );
 
+/**
+ * merge_top_of_branch_partials() convolves with a kernel of
+ * kernel_dispatch.hpp (the environment variable ECOEVOLITY_KERNEL picks the
+ * one used when none is given). All of them give the same bits, wherever the
+ * arithmetic of likelihood.cpp is not fused: on x86-64 in every build,
+ * because that file is always compiled with -ffp-contract=off there, and
+ * elsewhere in a build with -ffp-contract=off. A default arm64 build lets the
+ * compiler fuse (see likelihood.cpp), which changes the last bits, and the
+ * kernels can differ from the scalar path.
+ */
 void merge_top_of_branch_partials(
         const unsigned int allele_count_child1,
         const unsigned int allele_count_child2,
         std::vector<double> & top_partials_child1,
         std::vector<double> & top_partials_child2,
         unsigned int & merged_allele_count,
-        std::vector<double> & merged_pattern_probs);
+        std::vector<double> & merged_pattern_probs,
+        const kernel_dispatch::Kernel & kernel = kernel_dispatch::automatic_kernel());
 
 // Hash the bits of a fixed battery through the likelihood code, taking the
 // matrix exponential through `kernel`, and through the C library's log, exp

@@ -26,7 +26,7 @@ set(ECOEVOLITY_SOURCES
 # The sources with vector kernels. On x86 and x86-64 they are compiled
 # without fused multiply-adds (see StrictX86Kernels.cmake), which needs them as
 # sources of their own: everything else is one file that includes the rest.
-set(ECOEVOLITY_KERNEL_SOURCES solve_kernels.cpp)
+set(ECOEVOLITY_KERNEL_SOURCES solve_kernels.cpp likelihood.cpp)
 ecoevolity_targets_x86(ECOEVOLITY_TARGETS_X86)
 set(ECOEVOLITY_UNITY_SOURCES ${ECOEVOLITY_SOURCES})
 set(ECOEVOLITY_SEPARATE_SOURCES)

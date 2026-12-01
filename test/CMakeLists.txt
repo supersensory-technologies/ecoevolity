@@ -60,7 +60,9 @@ set(ECOEVOLITY_SOURCES
     "${ECOEVOLITY_SOURCE_DIR}/data.cpp")
 
 # The sources with vector kernels are compiled as the library compiles them
-ecoevolity_compile_x86_kernels_unfused("${ECOEVOLITY_SOURCE_DIR}/solve_kernels.cpp")
+ecoevolity_compile_x86_kernels_unfused(
+    "${ECOEVOLITY_SOURCE_DIR}/solve_kernels.cpp"
+    "${ECOEVOLITY_SOURCE_DIR}/likelihood.cpp")
 
 if (BUILD_WITH_THREADS)
     set(TEST_LIBRARIES_TO_LINK ${NCL_LIBRARIES} ${YAML_CPP_LIBRARY} ${CMAKE_THREAD_LIBS_INIT})
