@@ -444,16 +444,16 @@ std::vector< std::vector<double> > compute_root_probabilities(
             ploidy);
 }
 
-double compute_root_likelihood(
-        const BiallelicPatternProbabilityMatrix& root_bottom_partials,
-        const double root_population_size,
-        const double u,
-        const double v,
-        const double mutation_rate,
-        const double ploidy
+namespace {
+
+// The sum over the root's bottom partials weighted by its conditionals, with
+// the same statements however the conditionals (rows 1..N at least) were
+// obtained
+double root_likelihood_from_conditionals(
+        const unsigned int N,
+        const std::vector< std::vector<double> > & conditionals,
+        const BiallelicPatternProbabilityMatrix& root_bottom_partials
         ) {
-    unsigned int N = root_bottom_partials.get_allele_count();
-    std::vector< std::vector<double> > conditionals = compute_root_probabilities(N, root_population_size, u, v, mutation_rate, ploidy);
 
     // ECOEVOLITY_DEBUG(
     //     for (unsigned int n = 1; n <= N; ++n) {
@@ -503,6 +503,44 @@ double compute_root_likelihood(
     return sum;
 }
 
+} // namespace
+
+double compute_root_likelihood(
+        const BiallelicPatternProbabilityMatrix& root_bottom_partials,
+        const double root_population_size,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy
+        ) {
+    const unsigned int N = root_bottom_partials.get_allele_count();
+    const std::vector< std::vector<double> > conditionals = compute_root_probabilities(N, root_population_size, u, v, mutation_rate, ploidy);
+    return root_likelihood_from_conditionals(N, conditionals, root_bottom_partials);
+}
+
+const std::vector< std::vector<double> > & RootConditionals::get(const unsigned int N) {
+    if ((! this->held_) || (N == 0) || (N > this->allele_count_)) {
+        this->conditionals_ = compute_root_probabilities(
+                N,
+                this->population_size_,
+                this->u_,
+                this->v_,
+                this->mutation_rate_,
+                this->ploidy_);
+        this->allele_count_ = N;
+        this->held_ = true;
+    }
+    return this->conditionals_;
+}
+
+double compute_root_likelihood(
+        const BiallelicPatternProbabilityMatrix& root_bottom_partials,
+        RootConditionals& root_conditionals
+        ) {
+    const unsigned int N = root_bottom_partials.get_allele_count();
+    return root_likelihood_from_conditionals(N, root_conditionals.get(N), root_bottom_partials);
+}
+
 double compute_root_likelihood(
         const PopulationNode& root,
         const double u,
@@ -540,6 +578,28 @@ double compute_pattern_likelihood(
     return compute_root_likelihood(root, u, v, mutation_rate, ploidy);
 }
 
+double compute_pattern_likelihood(
+        PopulationNode& root,
+        const std::vector<unsigned int>& red_allele_counts,
+        const std::vector<unsigned int>& allele_counts,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        const bool markers_are_dominant,
+        RootConditionals& root_conditionals
+        ) {
+    compute_pattern_partials(root,
+            red_allele_counts,
+            allele_counts,
+            u,
+            v,
+            mutation_rate,
+            ploidy,
+            markers_are_dominant);
+    return compute_root_likelihood(root.get_bottom_pattern_probs(), root_conditionals);
+}
+
 void compute_constant_pattern_log_likelihood_correction(
         PopulationNode& root,
         const std::vector< std::vector<unsigned int> > & unique_allele_counts,
@@ -553,6 +613,12 @@ void compute_constant_pattern_log_likelihood_correction(
         double& constant_log_likelihood_correction 
         ) {
     double lnl_correction = 0.0;
+    RootConditionals root_conditionals(
+            root.get_population_size(),
+            u,
+            v,
+            mutation_rate,
+            ploidy);
     for (unsigned int pattern_idx = 0;
             pattern_idx < unique_allele_count_weights.size();
             ++pattern_idx) {
@@ -566,7 +632,8 @@ void compute_constant_pattern_log_likelihood_correction(
                 v,
                 mutation_rate,
                 ploidy,
-                markers_are_dominant);
+                markers_are_dominant,
+                root_conditionals);
         double all_red_likelihood = all_green_likelihood;
         if (! state_frequencies_are_constrained) {
             all_red_likelihood = compute_pattern_likelihood(root,
@@ -576,7 +643,8 @@ void compute_constant_pattern_log_likelihood_correction(
                     v,
                     mutation_rate,
                     ploidy,
-                    markers_are_dominant);
+                    markers_are_dominant,
+                    root_conditionals);
         }
         double variable_likelihood = 1.0 - all_green_likelihood - all_red_likelihood;
         if (variable_likelihood <= 0.0) {
@@ -690,6 +758,12 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
     std::vector<BiallelicPatternProbabilityMatrix> root_bottom_partials;
     std::vector<const BiallelicPatternProbabilityMatrix *> child_top_partials;
     double log_likelihood = 0.0;
+    RootConditionals root_conditionals(
+            root.get_population_size(),
+            u,
+            v,
+            mutation_rate,
+            ploidy);
 
     for (unsigned int tile_start = start_index; tile_start < stop_index; tile_start += tile_size) {
         const unsigned int number_of_patterns = std::min(tile_size, stop_index - tile_start);
@@ -739,15 +813,22 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
             }
         }
 
+        // The root's conditionals do not depend on the pattern: one table at
+        // the tile's largest allele count serves every pattern in it.
+        unsigned int tile_root_allele_count = 0;
+        for (unsigned int p = 0; p < number_of_patterns; ++p) {
+            tile_root_allele_count = std::max(tile_root_allele_count,
+                    root_bottom_partials.at(p).get_allele_count());
+        }
+        if (tile_root_allele_count > 0) {
+            root_conditionals.get(tile_root_allele_count);
+        }
+
         for (unsigned int p = 0; p < number_of_patterns; ++p) {
             const unsigned int pattern_idx = tile_start + p;
             double pattern_likelihood = compute_root_likelihood(
                     root_bottom_partials.at(p),
-                    root.get_population_size(),
-                    u,
-                    v,
-                    mutation_rate,
-                    ploidy);
+                    root_conditionals);
             if (pattern_likelihood <= 0.0) {
                 return -std::numeric_limits<double>::infinity();
             }
