@@ -27,6 +27,7 @@
 #include <array>
 #include <cmath>
 #include <algorithm>
+#include <cstring>
 #include <stdexcept>
 
 #include "debug.hpp"
@@ -163,6 +164,82 @@ class AbstractMatrix {
         }
 };
 
+/**
+ * Pattern-independent part of QMatrix::solve() for one branch.
+ *
+ * Each central block solve eliminates downwards and then substitutes back.
+ * The elimination pivots and multipliers depend only on the rates (u, v,
+ * population size), the block size and the solve offset, which depends on
+ * the branch length; they never depend on the vector being solved for, nor
+ * on the size of Q, so the factors for a smaller allele count are a prefix
+ * of those for a larger one. Every site pattern at a node solves with the
+ * same rates and the same 12 offsets, so the first pattern computes them
+ * here and the others reuse them, extending them when a pattern has more
+ * alleles at the node (missing data). This is like factorising a matrix
+ * once and back-substituting for many right-hand sides.
+ *
+ * The factors are computed by the same expressions as the uncached solve,
+ * and are reused only when every input matches bit for bit, so reuse changes
+ * no result.
+ */
+class QMatrixSolveCache {
+    friend class QMatrix;
+    private:
+        double u_ = 0.0;
+        double v_ = 0.0;
+        double population_size_ = 0.0;
+        double time_ = 0.0;
+        // One slot per offset; a branch uses at most 12 (one per pole of the
+        // rational approximation in MatrixExponentiator). Slot storage is
+        // kept when the inputs change, so a node reuses its allocations.
+        unsigned int number_of_slots_ = 0;
+        std::vector<Complex> offsets_;
+        // Blocks 1..factored_blocks_[slot] are computed. Block n of a slot
+        // occupies indices n(n+1)/2 - 1 to n(n+1)/2 - 1 + n, the layout of
+        // BiallelicPatternProbabilityMatrix.
+        std::vector<unsigned int> factored_blocks_;
+        std::vector< std::vector<Complex> > pivots_;
+        std::vector< std::vector<Complex> > multipliers_;
+
+        // Memory budget per node: the tables hold two Complex per entry of
+        // the pattern matrix per slot, so they grow with the square of the
+        // allele count. Branches whose tables would exceed the budget, and
+        // any offset beyond the 12 slots, solve uncached. Tables are
+        // allocated exactly, so the budget caps their allocated bytes. With
+        // 12 slots it admits up to 72 alleles.
+        static const unsigned int max_slots_ = 12;
+        static const std::size_t max_bytes_ = 1 << 20;
+
+        static bool fits_budget(unsigned int n) {
+            const std::size_t entries = ((((std::size_t)n + 1) * ((std::size_t)n + 2)) / 2) - 1;
+            return (entries * 2 * sizeof(Complex) * max_slots_) <= max_bytes_;
+        }
+
+        static bool same_bits(double a, double b) {
+            return std::memcmp(&a, &b, sizeof(double)) == 0;
+        }
+
+        /**
+         * Keep the factors if they were computed for exactly these inputs,
+         * otherwise forget them. Comparing bits rather than values means a
+         * NaN input matches itself and -0.0 does not match 0.0; either way
+         * identical bits in give identical bits out.
+         */
+        void prepare(double u, double v, double population_size, double time) {
+            if (same_bits(u, this->u_) &&
+                    same_bits(v, this->v_) &&
+                    same_bits(population_size, this->population_size_) &&
+                    same_bits(time, this->time_)) {
+                return;
+            }
+            this->u_ = u;
+            this->v_ = v;
+            this->population_size_ = population_size;
+            this->time_ = time;
+            this->number_of_slots_ = 0;
+        }
+};
+
  /**
  * @note    Translated/modified from QMatrix class of the SnAP
  *          package.
@@ -173,6 +250,15 @@ class QMatrix : public AbstractMatrix {
         double v_;
         double coalescence_rate_;
         unsigned int n_;
+        // Scratch for the complex solve and its central blocks, sized on first use and reused
+        // by every solve on this matrix (12 per matrix exponential). Every
+        // element is written before it is read, so reuse changes no result.
+        std::vector<Complex> solve_xn_;
+        std::vector<Complex> solve_yn_;
+        std::vector<Complex> block_d_;
+        std::vector<Complex> block_e_;
+        // Shared elimination factors, or nullptr to compute them in every solve
+        QMatrixSolveCache * solve_cache_ = nullptr;
 
     public:
         QMatrix(unsigned int n, double u, double v, double population_size) {
@@ -180,6 +266,16 @@ class QMatrix : public AbstractMatrix {
             this->u_ = u;
             this->v_ = v;
             this->coalescence_rate_ = (2.0 / population_size);
+        }
+        // Solves with the shared factors of `solve_cache`, which this prepares
+        // for these inputs and the branch length `time`: a cache that is
+        // kept for other inputs forgets its factors, so the factors it holds
+        // are always those of this matrix.
+        QMatrix(unsigned int n, double u, double v, double population_size,
+                double time, QMatrixSolveCache & solve_cache) :
+            QMatrix(n, u, v, population_size) {
+            solve_cache.prepare(u, v, population_size, time);
+            this->solve_cache_ = &solve_cache;
         }
 
         unsigned int get_nrows() const {
@@ -500,12 +596,12 @@ class QMatrix : public AbstractMatrix {
                 x.at(i).im_ = 0;
             }
             
-            std::vector<Complex> xn (this->n_ + 1);
-            std::vector<Complex> yn (this->n_ + 1);
-            // for (unsigned int i = 0; i < (this->n_ + 1); ++i) {
-            //     xn.at(i) = Complex();
-            //     yn.at(i) = Complex();
-            // }
+            if (this->solve_xn_.size() != this->n_ + 1) {
+                this->solve_xn_.assign(this->n_ + 1, Complex());
+                this->solve_yn_.assign(this->n_ + 1, Complex());
+            }
+            std::vector<Complex> & xn = this->solve_xn_;
+            std::vector<Complex> & yn = this->solve_yn_;
             
             
             unsigned int xptr = x.size() - 1 - this->n_;
@@ -516,14 +612,8 @@ class QMatrix : public AbstractMatrix {
                 yn.at(i).re_ = y.at(yptr + i).re_;
                 yn.at(i).im_ = y.at(yptr + i).im_;
             }
-            this->solve_central_block(
-                    yn,
-                    offset,
-                    this->n_,
-                    this->u_,
-                    this->v_,
-                    this->coalescence_rate_,
-                    xn);
+            const int slot = this->get_solve_cache_slot(offset);
+            this->solve_central_block_for_solve(yn, offset, this->n_, slot, xn);
 
             for (unsigned int i = 0; i < xn.size(); ++i) {
                 x.at(xptr+i).re_ = xn.at(i).re_;
@@ -544,14 +634,7 @@ class QMatrix : public AbstractMatrix {
                     yn.at(r).im_ = y.at(yptr + r).im_ - yn.at(r).im_; 
                 }
                 
-                this->solve_central_block(
-                        yn,
-                        offset,
-                        n,
-                        this->u_,
-                        this->v_,
-                        this->coalescence_rate_,
-                        xn);
+                this->solve_central_block_for_solve(yn, offset, n, slot, xn);
                 
                 for (unsigned int i = 0; i <= n; ++i) {
                     x.at(xptr + i).re_ = xn.at(i).re_;
@@ -627,14 +710,13 @@ class QMatrix : public AbstractMatrix {
                 }
             }
             else {
-                std::vector<Complex> d (n+1, Complex());
-                // for (unsigned int i = 0; i < n+1; ++i) {
-                //     d.at(i) = Complex();
-                // }
-                std::vector<Complex> e (n+1, Complex());
-                // for (unsigned int i = 0; i < n+1; ++i) {
-                //     e.at(i) = Complex();
-                // }
+                // Reused scratch; sized here too, so a direct call works.
+                if (this->block_d_.size() < n + 1) {
+                    this->block_d_.assign(n + 1, Complex());
+                    this->block_e_.assign(n + 1, Complex());
+                }
+                std::vector<Complex> & d = this->block_d_;
+                std::vector<Complex> & e = this->block_e_;
                 d.at(0).re_ = K.re_;
                 d.at(0).im_ = K.im_;
                 e.at(0).re_ = y.at(0).re_;
@@ -664,6 +746,153 @@ class QMatrix : public AbstractMatrix {
                     x.at(r).divide(tmp, d.at(r));
                 }
             }
+        }
+
+        /**
+         * Whether solves use cached factors: only the general (u > 0 and
+         * v > 0) central block does, and only within the cache's memory
+         * budget.
+         */
+        bool solves_use_cache() const {
+            return (this->solve_cache_ && (this->v_ != 0.0) && (this->u_ != 0.0) &&
+                    QMatrixSolveCache::fits_budget(this->n_));
+        }
+
+        /**
+         * Index of the cache slot holding the factors for this offset,
+         * computing them on first use, or -1 when solves are not cached.
+         */
+        int get_solve_cache_slot(const Complex& offset) {
+            if (! this->solves_use_cache()) {
+                return -1;
+            }
+            QMatrixSolveCache & cache = *this->solve_cache_;
+            unsigned int slot = 0;
+            while ((slot < cache.number_of_slots_) &&
+                    ! (QMatrixSolveCache::same_bits(cache.offsets_[slot].re_, offset.re_) &&
+                       QMatrixSolveCache::same_bits(cache.offsets_[slot].im_, offset.im_))) {
+                ++slot;
+            }
+            if (slot == cache.number_of_slots_) {
+                if (slot >= QMatrixSolveCache::max_slots_) {
+                    return -1;
+                }
+                if (cache.offsets_.size() <= slot) {
+                    cache.offsets_.push_back(Complex());
+                    cache.factored_blocks_.push_back(0);
+                    cache.pivots_.push_back(std::vector<Complex>());
+                    cache.multipliers_.push_back(std::vector<Complex>());
+                }
+                cache.offsets_[slot] = offset;
+                cache.factored_blocks_[slot] = 0;
+                ++cache.number_of_slots_;
+            }
+            if (cache.factored_blocks_[slot] < this->n_) {
+                // Counted only once complete, so a throw leaves no partial block.
+                this->factor_central_blocks(offset,
+                        cache.factored_blocks_[slot] + 1,
+                        cache.pivots_[slot],
+                        cache.multipliers_[slot]);
+                cache.factored_blocks_[slot] = this->n_;
+            }
+            return slot;
+        }
+
+        /**
+         * The elimination half of solve_central_block() for blocks
+         * first_block..N, statement for statement.
+         */
+        void factor_central_blocks(
+                const Complex& offset,
+                unsigned int first_block,
+                std::vector<Complex>& pivots,
+                std::vector<Complex>& multipliers) const {
+            const double u = this->u_;
+            const double v = this->v_;
+            const double coalescence_rate = this->coalescence_rate_;
+            const unsigned int size = (((this->n_ + 1) * (this->n_ + 2)) / 2) - 1;
+            if (pivots.size() < size) {
+                // Reserve exactly, so growth (missing data) never allocates
+                // past the budget the way resize() alone may.
+                pivots.reserve(size);
+                multipliers.reserve(size);
+                pivots.resize(size);
+                multipliers.resize(size);
+            }
+            Complex tmp = Complex();
+            for (unsigned int n = first_block; n <= this->n_; ++n) {
+                const unsigned int start = ((n * (n + 1)) / 2) - 1;
+                Complex * d = &pivots[start];
+                Complex * m = &multipliers[start];
+                Complex K = Complex((double)(-coalescence_rate*(double)n*(n-1.0)/2.0 - n*v) + offset.re_, offset.im_);
+                d[0].re_ = K.re_;
+                d[0].im_ = K.im_;
+                for (unsigned int r = 1; r <= n; ++r) {
+                    this->check_mrr(d[r-1]);
+                    tmp.re_ = r*u;
+                    tmp.im_ = 0.0;
+                    m[r].divide(tmp, d[r-1]);
+                    d[r].re_ = K.re_+r*(v-u) - m[r].re_*(n-r+1.0)*v;
+                    d[r].im_ = K.im_+        - m[r].im_*(n-r+1.0)*v;
+                }
+            }
+        }
+
+        /**
+         * The general branch of solve_central_block() with the elimination
+         * factors taken from a cache slot: only the parts that depend on y
+         * are computed, by the same statements.
+         */
+        void solve_central_block_factored(
+                const std::vector<Complex>& y,
+                unsigned int slot,
+                unsigned int n,
+                std::vector<Complex>& x) {
+            const unsigned int start = ((n * (n + 1)) / 2) - 1;
+            const Complex * d = &this->solve_cache_->pivots_[slot][start];
+            const Complex * m = &this->solve_cache_->multipliers_[slot][start];
+            const double v = this->v_;
+            if (this->block_e_.size() < n + 1) {
+                this->block_d_.assign(n + 1, Complex());
+                this->block_e_.assign(n + 1, Complex());
+            }
+            std::vector<Complex> & e = this->block_e_;
+            Complex tmp = Complex();
+            e[0].re_ = y[0].re_;
+            e[0].im_ = y[0].im_;
+            for (unsigned int r = 1; r <= n; ++r) {
+                tmp.mul(m[r], e[r-1]);
+                e[r].re_ = y[r].re_ - tmp.re_;
+                e[r].im_ = y[r].im_ - tmp.im_;
+            }
+            x[n].divide(e[n], d[n]);
+            // factor_central_blocks() has checked d[0..n-1]
+            for (unsigned int xr = n; xr >= 1; --xr) {
+                unsigned int r = xr - 1;
+                tmp.re_ = (e[r].re_ - (double)(n-r)*v*x[r+1].re_);
+                tmp.im_ = (e[r].im_ - (double)(n-r)*v*x[r+1].im_);
+                x[r].divide(tmp, d[r]);
+            }
+        }
+
+        void solve_central_block_for_solve(
+                const std::vector<Complex>& y,
+                const Complex& offset,
+                unsigned int n,
+                int slot,
+                std::vector<Complex>& x) {
+            if (slot < 0) {
+                this->solve_central_block(
+                        y,
+                        offset,
+                        n,
+                        this->u_,
+                        this->v_,
+                        this->coalescence_rate_,
+                        x);
+                return;
+            }
+            this->solve_central_block_factored(y, slot, n, x);
         }
 
         void check_mrr(double mrr_r, double mrr_i) const {
@@ -1000,7 +1229,29 @@ class MatrixExponentiator {
                 double t,
                 const BiallelicPatternProbabilityMatrix& x) const {
             QMatrix Q = QMatrix(N, u, v, population_size);
+            return this->expQTtx(Q, N, t, x);
+        }
 
+        // As above, with the solve factors shared through `solve_cache`
+        // by every call with the same inputs (see QMatrixSolveCache).
+        BiallelicPatternProbabilityMatrix expQTtx(
+                unsigned int N,
+                double u,
+                double v,
+                double population_size,
+                double t,
+                const BiallelicPatternProbabilityMatrix& x,
+                QMatrixSolveCache& solve_cache) const {
+            QMatrix Q = QMatrix(N, u, v, population_size, t, solve_cache);
+            return this->expQTtx(Q, N, t, x);
+        }
+
+    private:
+        BiallelicPatternProbabilityMatrix expQTtx(
+                QMatrix& Q,
+                unsigned int N,
+                double t,
+                const BiallelicPatternProbabilityMatrix& x) const {
             std::vector<double> prob_vector = x.get_pattern_prob_matrix();
             std::vector<double> xcol(prob_vector.size() + 1, 0.0);
             for (unsigned int i = 0; i < prob_vector.size(); ++i) {

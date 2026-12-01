@@ -84,13 +84,17 @@ TEST_CASE("Testing a merge and a matrix exponential against fixed bits",
         const double theta = 2 * 2.0 * 0.01 * 1.0;
         const double length = 0.05 * 1.0;
         const MatrixExponentiator exponentiator;
-        const BiallelicPatternProbabilityMatrix top = exponentiator.expQTtx(
-                4, 0.8, 1.4, theta, length, bottom);
-        REQUIRE(top.get_allele_count() == 4);
-        REQUIRE(top.get_pattern_prob_matrix().size() == 14);
-        for (unsigned int i = 0; i < 14; ++i) {
-            INFO("entry " << i);
-            REQUIRE(same_bits(top.get_pattern_prob_matrix().at(i), hex_double(expected_text[i])));
+        // Once with new solve factors, once reusing them
+        QMatrixSolveCache solve_cache;
+        for (unsigned int round = 0; round < 2; ++round) {
+            const BiallelicPatternProbabilityMatrix top = exponentiator.expQTtx(
+                    4, 0.8, 1.4, theta, length, bottom, solve_cache);
+            REQUIRE(top.get_allele_count() == 4);
+            REQUIRE(top.get_pattern_prob_matrix().size() == 14);
+            for (unsigned int i = 0; i < 14; ++i) {
+                INFO("entry " << i << ", round " << round);
+                REQUIRE(same_bits(top.get_pattern_prob_matrix().at(i), hex_double(expected_text[i])));
+            }
         }
     }
 }

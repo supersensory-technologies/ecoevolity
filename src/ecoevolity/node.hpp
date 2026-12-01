@@ -214,6 +214,10 @@ class PopulationNode: public BaseNode<PopulationNode>{
         int population_index_ = -1;
         BiallelicPatternProbabilityMatrix bottom_pattern_probs_;
         BiallelicPatternProbabilityMatrix top_pattern_probs_;
+        // Scratch like the pattern probs: solve factors shared by every
+        // pattern on this node's branch. A node made by the copy constructor
+        // or get_copy() starts with an empty cache and builds its own.
+        QMatrixSolveCache solve_cache_;
         std::shared_ptr<PositiveRealParameter> population_size_ = std::make_shared<PositiveRealParameter>(0.001);
         std::shared_ptr<PositiveRealParameter> stored_population_size_ = std::make_shared<PositiveRealParameter>(0.001);
 
@@ -435,6 +439,9 @@ class PopulationNode: public BaseNode<PopulationNode>{
         }
         const BiallelicPatternProbabilityMatrix& get_top_pattern_probs() const{
             return this->top_pattern_probs_;
+        }
+        QMatrixSolveCache& get_solve_cache() {
+            return this->solve_cache_;
         }
         BiallelicPatternProbabilityMatrix* clone_bottom_pattern_probs() const{
             return this->bottom_pattern_probs_.clone();
