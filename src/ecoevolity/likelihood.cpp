@@ -17,9 +17,115 @@
  * with Ecoevolity.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
+#include <cmath>
+#include <string>
+
 #include "likelihood.hpp"
+#include "checkpoint.hpp"
 
 const static MatrixExponentiator matrix_exponentiator;
+
+std::string get_arithmetic_fingerprint() {
+    checkpoint::Hash hash;
+    auto add = [&hash](const double x) {
+        hash.update(reinterpret_cast<const char *>(&x), sizeof(x));
+    };
+    // The two computations pinned by test/test_likelihood.cpp: a merge of the
+    // partials of a branch with 4 alleles and one with 3, and the matrix
+    // exponential of a branch with 4 alleles
+    std::vector<double> top1(14);
+    std::vector<double> top2(9);
+    for (unsigned int i = 0; i < top1.size(); ++i) {
+        top1.at(i) = 1.0 / (i + 3.0);
+    }
+    for (unsigned int i = 0; i < top2.size(); ++i) {
+        top2.at(i) = 0.3 / (i + 7.0);
+    }
+    std::vector<double> merged;
+    unsigned int merged_allele_count = 0;
+    merge_top_of_branch_partials(4, 3, top1, top2, merged_allele_count, merged);
+    for (double x : merged) {
+        add(x);
+    }
+    std::vector<double> bottom_values(14);
+    for (unsigned int i = 0; i < bottom_values.size(); ++i) {
+        bottom_values.at(i) = 1.0 / (i + 5.0);
+    }
+    const BiallelicPatternProbabilityMatrix top = matrix_exponentiator.expQTtx(
+            4, 0.8, 1.4, 2 * 2.0 * 0.01 * 1.0, 0.05 * 1.0,
+            BiallelicPatternProbabilityMatrix(4, bottom_values));
+    for (double x : top.get_pattern_prob_matrix()) {
+        add(x);
+    }
+    // The C library's log, exp and pow. glibc picks an FMA or a baseline
+    // version of each by the CPU's features, and the two give different last
+    // bits for a small fraction of arguments (about 1 in 70,000 for log, 1 in
+    // 1,400 for exp and for pow), so a probe that is not one of those cannot
+    // tell them apart. These are such arguments. Each function was run over
+    // a scan of N arguments (index i from 0 to N - 1, doubles as in C, the
+    // result compared bit for bit):
+    //   log: N = 4,100,000; i = 100000 e + m, x = ldexp(1 + m/100000.0, e - 20),
+    //        e from 0 to 40, m from 0 to 99999;
+    //   exp: N = 4,000,000; x = -100 + 200 i / 4000000.0;
+    //   pow: N = 3,400,000; i = 200000 e + m, x = ldexp(1 + m/200000.0, e - 10),
+    //        e from 0 to 16, m from 0 to 199999, y = -3 + 6 (t - floor(t))
+    //        with t = 0.6180339887498949 (i + 1).
+    // Each scan ran once with the CPU's FMA and AVX features hidden from glibc
+    // (GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F) and once without,
+    // on glibc 2.35 and on 2.39. A hit is an index where the two results
+    // differ on both versions (60 for log, 2833 for exp, 2363 for pow). The
+    // scan is cut into 8 segments, [s N/8, (s + 1) N/8) in integer
+    // arithmetic, and a segment's argument is its hit nearest the middle index
+    // (lo + hi) / 2, trying the lower index first when two are as near. Log
+    // has no hit in segment 0. Each argument is followed by its index. The
+    // arguments are volatile so that the compiler cannot fold the calls.
+    const double log_inputs[] = {
+        9.550964355468751e-05,  // index 656483
+        0.039152187499999998,  // index 1525287
+        0.22660750000000002,  // index 1781286
+        6.6906800000000004,  // index 2267267
+        249.72672,  // index 2795099
+        5772.4518399999997,  // index 3240929
+        370532.67968};  // index 3841347
+    for (volatile double argument : log_inputs) {
+        add(std::log(argument));
+    }
+    const double exp_inputs[] = {
+        -87.489450000000005,  // index 250211
+        -62.49315,  // index 750137
+        -37.453699999999998,  // index 1250926
+        -12.499849999999995,  // index 1750003
+        12.527600000000007,  // index 2250552
+        37.501499999999993,  // index 2750030
+        62.645900000000012,  // index 3252918
+        87.675600000000003};  // index 3753512
+    for (volatile double argument : exp_inputs) {
+        add(std::exp(argument));
+    }
+    const double pow_inputs[][2] = {
+        {0.0020560449218749999, 2.2559484172670636},  // index 210539
+        {0.0092751562499999995, 1.0557520603761077},  // index 637444
+        {0.040964218750000003, -0.61260927957482636},  // index 1062171
+        {0.17934375, -1.4543661300558597},  // index 1486950
+        {0.773505, 2.7133260928094387},  // index 1909402
+        {3.3875999999999999, 1.737376157194376},  // index 2338760
+        {14.48484, -1.3375569772906601},  // index 2762121
+        {61.911680000000004, 1.8144749323837459}};  // index 3186948
+    for (const auto & input : pow_inputs) {
+        volatile double argument = input[0];
+        volatile double exponent = input[1];
+        add(std::pow(argument, exponent));
+    }
+    // A broader sample of arguments, which need not tell the versions apart
+    volatile double argument = 1.0;
+    for (unsigned int i = 0; i < 256; ++i) {
+        argument = std::ldexp(1.0 + (i / 257.0), static_cast<int>(i % 41) - 20);
+        add(std::log(argument));
+        argument = (static_cast<double>(i) - 128.0) / 3.1;
+        add(std::exp(argument));
+    }
+    return hash.hex();
+}
 
 void compute_leaf_partials(
         PopulationNode& node,

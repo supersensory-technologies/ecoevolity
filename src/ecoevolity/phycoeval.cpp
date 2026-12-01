@@ -73,3 +73,77 @@ void increment_log_path(
 
     log_path = string_util::join(path_elements, "-") + new_suffix;
 }
+
+std::string get_checkpoint_path(const std::string & state_log_path) {
+    const std::string marker = "-state-run-";
+    std::pair<std::string, std::string> prefix_ext = path::splitext(state_log_path);
+    std::string::size_type pos = prefix_ext.first.rfind(marker);
+    if (pos == std::string::npos) {
+        return state_log_path + ".checkpoint.txt";
+    }
+    return (prefix_ext.first.substr(0, pos) +
+            "-checkpoint-run-" +
+            prefix_ext.first.substr(pos + marker.size()) +
+            ".txt");
+}
+
+std::string get_standard_library_name() {
+    std::string name = "unknown";
+#if defined(_LIBCPP_VERSION)
+    name = "libc++";
+#elif defined(__GLIBCXX__)
+    name = "libstdc++";
+#endif
+    return name + "/" + std::to_string(sizeof(void *) * 8) + "-bit";
+}
+
+// The version of the program and, for a build from a git checkout, its commit,
+// but not the branch or the date that PROJECT_DETAILED_VERSION adds: the same
+// code built from another branch is the same program
+std::string get_program_identity() {
+    std::string identity = PROJECT_VERSION;
+#if PROJECT_SOURCE_IDENTIFIED
+    identity += std::string(" (") + PROJECT_GIT_SHA1 + ")";
+#endif
+    return identity;
+}
+
+std::string get_resume_command(
+        int argc,
+        char * argv[],
+        const std::string & checkpoint_path) {
+    auto quote = [](const std::string & s) -> std::string {
+        if ((! s.empty()) &&
+                (s.find_first_not_of(
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-")
+                 == std::string::npos)) {
+            return s;
+        }
+        std::string quoted = "\'";
+        for (char c : s) {
+            if (c == '\'') {
+                quoted += "\'\\\'\'";
+            }
+            else {
+                quoted += c;
+            }
+        }
+        quoted += "\'";
+        return quoted;
+    };
+    bool already_resuming = false;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if ((arg == "--resume") || (arg.compare(0, 9, "--resume=") == 0)) {
+            already_resuming = true;
+        }
+    }
+    std::string command = quote(argv[0]);
+    if (! already_resuming) {
+        command += " " + quote("--resume=" + checkpoint_path);
+    }
+    for (int i = 1; i < argc; ++i) {
+        command += " " + quote(argv[i]);
+    }
+    return command;
+}
