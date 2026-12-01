@@ -11,4 +11,5 @@
     biallelic-character-data
     yaml-config
     checkpoint-resume
+    performance
     tutorials/index

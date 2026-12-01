@@ -28,7 +28,8 @@ If you do not use the options below, |phyco|_ behaves as before.
 Its output is also the same as that of previous versions' on x86-64 (with the
 default build), and on Linux and macOS when both are built without fused
 multiply-adds; a default arm64 build fuses them, which changes the last bits
-of the numbers and, after some hundreds of generations, the chain.
+of the numbers and, after some hundreds of generations, the chain (see
+:ref:`Reproducibility <phycorepro>`).
 
 
 *****************************
@@ -163,7 +164,8 @@ When the run finishes, the tree log ends with ``END;`` like any other.
 You do not have to give ``--seed`` when resuming (it is read from the
 checkpoint), but if you do, it has to match.
 Checkpointing stays on while resuming, at the interval it had unless you give
-``--checkpoint-every``, and updates the checkpoint file you resumed from.
+``--checkpoint-every``, and updates the checkpoint file named for the logs
+(the one you resumed from, unless that is a copy).
 You can add ``--dry-run`` to check that a checkpoint matches your config file
 without resuming.
 
@@ -172,9 +174,10 @@ without resuming.
     To get identical output, resume with the same build of |phyco|_ that wrote
     the checkpoint.
     Every checkpoint records a fingerprint of the *arithmetic* of the build that
-    wrote it: a hash of the bits of a fixed set of calculations (a merge of
-    branch partials, a matrix exponential, and the C library's ``log``,
-    ``exp`` and ``pow``), made when |phyco|_ starts, with the code the likelihood uses.
+    wrote it: a hash of the bits of a fixed set of calculations (merges of
+    branch partials and matrix exponentials, through the kernel in use and
+    through the scalar code, and the C library's ``log``, ``exp`` and ``pow``),
+    made when |phyco|_ starts, with the code the likelihood uses.
     The probes can detect effects of the compiler, target, selected kernel
     and C library.
     A checkpoint is refused, with the differences listed, if the fingerprint,
@@ -184,13 +187,16 @@ without resuming.
     The fingerprint checks only the arithmetic it probes, not every possible
     input: matching probes are not proof that two builds or CPUs have identical
     arithmetic. In particular, a C library can select different implementations
-    on different CPUs (glibc selects FMA or non-FMA variants of ``log``, ``exp``
-    and ``pow``). Probes cover those functions too, but use the same build and
-    execution environment to resume, rather than treating the probes as a
-    guarantee about an untested move between machines.
+    on different CPUs: glibc selects FMA or non-FMA variants of ``log``, ``exp``
+    and ``pow``. The probes include arguments for which those variants give
+    different results (checked on glibc 2.35 and 2.39; other C libraries were
+    not), but use the same build and execution environment to resume, rather
+    than treating the probes as a guarantee about an untested move between
+    machines.
     On x86-64 the program's vector kernels are compiled without fused
-    multiply-adds. Changing ``ECOEVOLITY_KERNEL`` therefore
-    preserves their arithmetic; this does not make the C library CPU-independent.
+    multiply-adds (see :ref:`Reproducibility <phycorepro>`). Changing
+    ``ECOEVOLITY_KERNEL`` therefore preserves their arithmetic; this does not
+    make the C library CPU-independent.
     In a default arm64 build the compiler may fuse the scalar and vector paths
     differently, so their last bits can differ. A checkpoint is refused when
     the selected kernel, compiler, ``-march`` or C library changes any probe's

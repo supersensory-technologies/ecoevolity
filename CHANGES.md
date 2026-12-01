@@ -1,3 +1,31 @@
+Version 1.1.3 (working; not released)
+=====================================
+
+Changes
+-------
+
+-   Adding ``--checkpoint-every`` and ``--resume`` to ``phycoeval``: stop and
+    resume a run; the logs of a resumed run are identical to those of an
+    uninterrupted run, as long as it is resumed by the same build with the
+    same number of threads on the same system. A refused resume or a
+    checkpoint error (``EcoevolityError``) now makes ``phycoeval`` exit
+    with status 1 and release its lock file without a core dump; other
+    errors still abort, as in v1.1.2.
+-   Updating the likelihood: on synthetic benchmarks on 16-core x86-64 Linux,
+    gcc 12 with AVX-512 kernels, ``phycoeval`` runs 17-27x as fast as v1.1.2;
+    ``ecoevolity`` runs 7.2x as fast at one thread, 4.7x at four.
+    Measurements with the ``generic`` kernel (SSE2 or NEON) gave 15x/11x at
+    one/eight threads on the 48-allele benchmark. These are measurements,
+    not promised speed-ups. More memory is used (14 to 46 MB on one data
+    set); phycoeval keeps workers between generations. The vector kernels
+    need GCC 7, Clang 7 or Apple Clang 17; other compilers build the scalar
+    kernel only (``ECOEVOLITY_KERNEL=generic`` shows whether a build has
+    them). See "Speed, Memory and Reproducibility" for build and arithmetic
+    limits: builds without fused multiply-adds match v1.1.2 on Linux and
+    macOS, and so do default x86-64 builds; default arm64 builds need not.
+-   Fixing text centering (a crash on long branch names) and copy assignment of
+    ``BiallelicPatternProbabilityMatrix``.
+
 Version 1.1.2
 =============
 
