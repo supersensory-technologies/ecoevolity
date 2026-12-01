@@ -20,6 +20,14 @@
 #include "phycoeval.hpp"
 
 int main(int argc, char *argv[]) {
-    phycoeval_main<BasePopulationTree>(argc, argv);
-    return 0;
+    // A refused or failed run says why and exits with status 1, which leaves
+    // a checkpoint in place and lets the run's lock file go; an uncaught
+    // exception aborts instead, with a core dump
+    try {
+        return phycoeval_main<BasePopulationTree>(argc, argv);
+    }
+    catch (const EcoevolityError & e) {
+        std::cerr << "\n" << e.what() << "\n";
+        return 1;
+    }
 }

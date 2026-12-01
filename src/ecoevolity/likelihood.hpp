@@ -55,6 +55,12 @@ void merge_top_of_branch_partials(
         unsigned int & merged_allele_count,
         std::vector<double> & merged_pattern_probs);
 
+// Hash the bits of a fixed battery through the likelihood code and the
+// C library's log, exp and pow. Resume requires matching probes; they can
+// detect arithmetic differences but do not prove that every calculation on
+// another build or CPU would agree.
+std::string get_arithmetic_fingerprint();
+
 void compute_internal_partials(
         PopulationNode& node);
 
