@@ -408,6 +408,9 @@ int phycoeval_main(int argc, char * argv[]) {
     std::cout << string_util::banner('-') << "\n\n";
 
     std::cout << "Number of threads: " << nthreads << std::endl;
+    // Throws for an ECOEVOLITY_KERNEL that names no available kernel, before
+    // any work is done; says which kernel runs, on stderr, only if it is set.
+    kernel_dispatch::report_kernel_choice(std::cerr);
 
     if (dry_run) {
         return 0;

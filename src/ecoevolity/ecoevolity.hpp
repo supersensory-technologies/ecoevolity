@@ -211,6 +211,9 @@ int ecoevolity_main(int argc, char * argv[]) {
 
     comparisons.set_number_of_threads(nthreads);
     std::cout << "Number of threads: " << comparisons.get_number_of_threads() << std::endl;
+    // Throws for an ECOEVOLITY_KERNEL that names no available kernel, before
+    // any work is done; says which kernel runs, on stderr, only if it is set.
+    kernel_dispatch::report_kernel_choice(std::cerr);
 
     if (dry_run) {
         return 0;

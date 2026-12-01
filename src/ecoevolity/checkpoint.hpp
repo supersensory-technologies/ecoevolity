@@ -599,7 +599,7 @@ inline void verify_identity(
     descriptions["strict_on_triallelic_sites"] = "--relax-triallelic-sites";
     descriptions["standard_library"] = "the C++ standard library the program was built with";
     descriptions["program_version"] = "the version of the program";
-    descriptions["arithmetic"] = "the arithmetic of the build (its compiler, target and C library)";
+    descriptions["arithmetic"] = "the arithmetic of the build (its compiler, target, vector kernel and C library)";
 
     std::ostringstream problems;
     for (auto const & item : identity) {

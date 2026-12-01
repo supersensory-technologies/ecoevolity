@@ -29,14 +29,13 @@
 
 const static MatrixExponentiator matrix_exponentiator;
 
-std::string get_arithmetic_fingerprint() {
+std::string get_arithmetic_fingerprint(const kernel_dispatch::Kernel & kernel) {
     checkpoint::Hash hash;
     auto add = [&hash](const double x) {
         hash.update(reinterpret_cast<const char *>(&x), sizeof(x));
     };
-    // The two computations pinned by test/test_likelihood.cpp: a merge of the
-    // partials of a branch with 4 alleles and one with 3, and the matrix
-    // exponential of a branch with 4 alleles
+    // The merge of the partials of a branch with 4 alleles and one with 3
+    // (pinned by test/test_likelihood.cpp)
     std::vector<double> top1(14);
     std::vector<double> top2(9);
     for (unsigned int i = 0; i < top1.size(); ++i) {
@@ -51,18 +50,56 @@ std::string get_arithmetic_fingerprint() {
     for (double x : merged) {
         add(x);
     }
-    std::vector<double> bottom_values(14);
-    for (unsigned int i = 0; i < bottom_values.size(); ++i) {
-        bottom_values.at(i) = 1.0 / (i + 5.0);
+    // The matrix exponential as the likelihood takes it: expQTtx_patterns()
+    // with a solve cache and the kernel given, for patterns of two allele
+    // counts. The inputs are the same for every kernel, so that kernels that
+    // give the same bits give the same fingerprint, and the groups are sized
+    // so that every width of every kernel is taken, whole (a group of exactly
+    // that many patterns takes that width) and part-filled: the widths are
+    // 4, 8, 16 and 32.
+    const unsigned int group_sizes[] = {1, 3, 4, 7, 8, 15, 16, 31, 32};
+    for (unsigned int allele_count : {4u, 11u}) {
+        const std::size_t size = ((((std::size_t)allele_count + 1) * ((std::size_t)allele_count + 2)) / 2) - 1;
+        for (unsigned int group_size : group_sizes) {
+            std::vector<BiallelicPatternProbabilityMatrix> patterns;
+            for (unsigned int p = 0; p < group_size; ++p) {
+                std::vector<double> values(size);
+                for (unsigned int i = 0; i < size; ++i) {
+                    values.at(i) = 1.0 / (i + 5.0 + 3.0 * p);
+                }
+                patterns.push_back(BiallelicPatternProbabilityMatrix(allele_count, values));
+            }
+            std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+            for (const BiallelicPatternProbabilityMatrix & pattern : patterns) {
+                inputs.push_back(&pattern);
+            }
+            QMatrixSolveCache solve_cache;
+            std::vector<BiallelicPatternProbabilityMatrix> outputs;
+            matrix_exponentiator.expQTtx_patterns(
+                    allele_count, 0.8, 1.4, 2 * 2.0 * 0.01 * 1.0, 0.05 * 1.0,
+                    inputs, solve_cache, outputs, kernel);
+            for (const BiallelicPatternProbabilityMatrix & output : outputs) {
+                for (double x : output.get_pattern_prob_matrix()) {
+                    add(x);
+                }
+            }
+        }
     }
-    // The solve factors are shared through a cache, as the likelihood does it
-    QMatrixSolveCache solve_cache;
-    const BiallelicPatternProbabilityMatrix top = matrix_exponentiator.expQTtx(
-            4, 0.8, 1.4, 2 * 2.0 * 0.01 * 1.0, 0.05 * 1.0,
-            BiallelicPatternProbabilityMatrix(4, bottom_values),
-            solve_cache);
-    for (double x : top.get_pattern_prob_matrix()) {
-        add(x);
+    // The scalar solve, which the likelihood takes whatever the kernel for
+    // more than 72 alleles and at zero time
+    {
+        std::vector<double> values(14);
+        for (unsigned int i = 0; i < values.size(); ++i) {
+            values.at(i) = 1.0 / (i + 5.0);
+        }
+        QMatrixSolveCache solve_cache;
+        const BiallelicPatternProbabilityMatrix top = matrix_exponentiator.expQTtx(
+                4, 0.8, 1.4, 2 * 2.0 * 0.01 * 1.0, 0.05 * 1.0,
+                BiallelicPatternProbabilityMatrix(4, values),
+                solve_cache);
+        for (double x : top.get_pattern_prob_matrix()) {
+            add(x);
+        }
     }
     // The C library's log, exp and pow. glibc picks an FMA or a baseline
     // version of each by the CPU's features, and the two give different last
@@ -228,6 +265,54 @@ void compute_top_of_branch_partials(
             mutation_rate,
             ploidy,
             node.get_solve_cache()));
+}
+
+void get_top_of_branch_partials_for_patterns(
+        const std::vector<BiallelicPatternProbabilityMatrix>& bottom_partials,
+        const double population_size,
+        const double branch_length,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        QMatrixSolveCache& solve_cache,
+        std::vector<BiallelicPatternProbabilityMatrix>& top_partials
+        ) {
+    top_partials.clear();
+    top_partials.resize(bottom_partials.size());
+    // Patterns with the same allele count share Q, so they are solved
+    // together; with missing data a branch has several counts.
+    std::map<unsigned int, std::vector<unsigned int> > patterns_by_allele_count;
+    for (unsigned int p = 0; p < bottom_partials.size(); ++p) {
+        const unsigned int n = bottom_partials.at(p).get_allele_count();
+        if (n == 0) {
+            top_partials.at(p).copy(bottom_partials.at(p));
+            continue;
+        }
+        patterns_by_allele_count[n].push_back(p);
+    }
+    double theta = 2 * ploidy * population_size * mutation_rate;
+    double length = branch_length * mutation_rate;
+    std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+    std::vector<BiallelicPatternProbabilityMatrix> outputs;
+    for (auto & group : patterns_by_allele_count) {
+        inputs.clear();
+        for (unsigned int p : group.second) {
+            inputs.push_back(&bottom_partials.at(p));
+        }
+        matrix_exponentiator.expQTtx_patterns(
+                group.first,
+                u,
+                v,
+                theta,
+                length,
+                inputs,
+                solve_cache,
+                outputs);
+        for (unsigned int i = 0; i < group.second.size(); ++i) {
+            top_partials.at(group.second.at(i)).copy(outputs.at(i));
+        }
+    }
 }
 
 void merge_top_of_branch_partials(
@@ -1039,18 +1124,16 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
                 else {
                     std::shared_ptr<std::vector<BiallelicPatternProbabilityMatrix> > computed =
                             std::make_shared<std::vector<BiallelicPatternProbabilityMatrix> >();
-                    computed->reserve(number_of_patterns);
-                    for (unsigned int p = 0; p < number_of_patterns; ++p) {
-                        computed->push_back(get_top_of_branch_partials(
-                                node_bottom_partials.at(p),
-                                node.get_population_size(),
-                                node.get_length(),
-                                u,
-                                v,
-                                mutation_rate,
-                                ploidy,
-                                node.get_solve_cache()));
-                    }
+                    get_top_of_branch_partials_for_patterns(
+                            node_bottom_partials,
+                            node.get_population_size(),
+                            node.get_length(),
+                            u,
+                            v,
+                            mutation_rate,
+                            ploidy,
+                            node.get_solve_cache(),
+                            *computed);
                     if (cache) {
                         cache->insert(cache_key, computed);
                     }

@@ -86,7 +86,8 @@ are byte-identical, and (optionally) that a run without the new options is
 byte-identical to the output of a build without the checkpoint code. It also
 checks that a checkpoint interval of less than one sample is refused, that a
 `SIGTERM` that arrives twice in a row (as from GNU `timeout`) stops the run
-once, with a checkpoint, instead of forcing an exit, and,
+once, with a checkpoint, instead of forcing an exit, that a checkpoint of each
+vector kernel resumes (an x86-64 build's kernels all resume each other's), and,
 on Linux x86-64, that a checkpoint is refused when glibc's FMA or baseline
 versions of `log`, `exp` and `pow` differ. To compare with a build
 without the checkpoint options, build that code in a separate build directory

@@ -35,6 +35,7 @@
 #include "error.hpp"
 #include "vector2d.hpp"
 #include "complex.hpp"
+#include "solve_kernels.hpp"
 
 class BiallelicPatternProbabilityMatrix {
     public:
@@ -896,6 +897,38 @@ class QMatrix : public AbstractMatrix {
             this->solve_central_block_factored(y, slot, n, x);
         }
 
+    public:
+        /**
+         * The pivots and multipliers of the shared solve factors for these
+         * offsets, factored as far as this matrix's allele count needs, for
+         * kernels that solve many right-hand sides with them (see
+         * SolveKernelInput). Returns false when solves are not cached, or
+         * an offset has no slot; the pointers are then not set. They stay
+         * valid until the cache is next prepared or extended.
+         */
+        bool get_solve_factors(
+                const Complex * offsets,
+                unsigned int number_of_offsets,
+                const Complex ** pivots,
+                const Complex ** multipliers) {
+            int slots[SOLVE_KERNEL_POLES];
+            if (number_of_offsets > SOLVE_KERNEL_POLES) {
+                return false;
+            }
+            for (unsigned int i = 0; i < number_of_offsets; ++i) {
+                slots[i] = this->get_solve_cache_slot(offsets[i]);
+                if (slots[i] < 0) {
+                    return false;
+                }
+            }
+            for (unsigned int i = 0; i < number_of_offsets; ++i) {
+                pivots[i] = this->solve_cache_->pivots_[slots[i]].data();
+                multipliers[i] = this->solve_cache_->multipliers_[slots[i]].data();
+            }
+            return true;
+        }
+
+
         void check_mrr(double mrr_r, double mrr_i) const {
             if ((std::abs(mrr_r) < 1e-20) && (std::abs(mrr_i) < 1e-20)) {
                throw EcoevolityError("QMatrix.check_mrr(): Error in matrix solve");
@@ -1275,6 +1308,86 @@ class MatrixExponentiator {
                 QMatrixSolveCache& solve_cache) const {
             QMatrix Q = QMatrix(N, u, v, population_size, t, solve_cache);
             return this->expQTtx(Q, N, t, x);
+        }
+
+        /**
+         * expQTtx() with a shared solve cache for several patterns with the
+         * same allele count N, solved together by a vector kernel (see
+         * kernel_dispatch.hpp), as many at a time as there are patterns left up to
+         * the widest group the kernel solves. ys
+         * receives one matrix per input, in order, each exactly the result
+         * of expQTtx() for that input, whichever the kernel, on x86-64 and in
+         * a build without fused multiply-adds (see solve_kernels.hpp).
+         */
+        void expQTtx_patterns(
+                unsigned int N,
+                double u,
+                double v,
+                double population_size,
+                double t,
+                const std::vector<const BiallelicPatternProbabilityMatrix *>& xs,
+                QMatrixSolveCache& solve_cache,
+                std::vector<BiallelicPatternProbabilityMatrix>& ys,
+                const kernel_dispatch::Kernel & kernel = kernel_dispatch::automatic_kernel()) const {
+            const std::size_t expected_size = ((((std::size_t)N + 1) * ((std::size_t)N + 2)) / 2) - 1;
+            for (const BiallelicPatternProbabilityMatrix * x : xs) {
+                if ((N == 0) ||
+                        (! x) ||
+                        (x->get_allele_count() != N) ||
+                        (x->get_pattern_prob_matrix().size() != expected_size)) {
+                    throw EcoevolityError(
+                            "MatrixExponentiator.expQTtx_patterns(): every pattern must have N > 0 alleles and their probabilities");
+                }
+            }
+            QMatrix Q = QMatrix(N, u, v, population_size, t, solve_cache);
+            ys.clear();
+            // Kernels need the cached factors; otherwise (and at zero time,
+            // which solves nothing) each pattern goes through expQTtx() on
+            // its own. Even one pattern is solved faster by the narrowest
+            // kernel than by expQTtx().
+            const SolveKernelPlan plan = get_solve_kernel_plan(kernel);
+            SolveKernelInput input;
+            bool use_kernel = (plan.number_of_parts > 0) && (t != 0) && Q.solves_use_cache();
+            if (use_kernel) {
+                // cf_expmvCOMPLEX()'s single step
+                const unsigned int steps = 1;
+                const double stepsize = t/(double)steps;
+                Complex offsets[CF_SOLVES_];
+                for (unsigned int i = 0; i < CF_SOLVES_; ++i) {
+                    offsets[i] = Complex(-this->zi_real_.at(i) / stepsize, -this->zi_imag_.at(i) / stepsize);
+                }
+                use_kernel = Q.get_solve_factors(offsets, CF_SOLVES_, input.pivots, input.multipliers);
+                input.allele_count = N;
+                input.v = v;
+                input.coalescence_rate = (2.0 / population_size);
+                input.stepsize = stepsize;
+                for (unsigned int i = 0; i < CF_DEG_; ++i) {
+                    input.term_real[i] = this->ci_real_.at(i);
+                    input.term_imag[i] = this->ci_imag_.at(i);
+                }
+            }
+            unsigned int first = 0;
+            while (first < xs.size()) {
+                const unsigned int left = (unsigned int)xs.size() - first;
+                if (! use_kernel) {
+                    ys.push_back(this->expQTtx(Q, N, t, *xs[first]));
+                    ++first;
+                    continue;
+                }
+                const SolveKernelPart & part = plan.part_for(left);
+                const unsigned int lanes = std::min(part.lanes, left);
+                std::vector< std::vector<double> > results(lanes, std::vector<double>(expected_size));
+                input.lanes = lanes;
+                for (unsigned int p = 0; p < lanes; ++p) {
+                    input.probs[p] = xs[first + p]->get_pattern_prob_matrix().data();
+                    input.results[p] = results[p].data();
+                }
+                part.function(input);
+                for (unsigned int p = 0; p < lanes; ++p) {
+                    ys.push_back(BiallelicPatternProbabilityMatrix(N, results[p]));
+                }
+                first += lanes;
+            }
         }
 
     private:
