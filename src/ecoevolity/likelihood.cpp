@@ -172,18 +172,36 @@ void merge_top_of_branch_partials(
         std::vector<double> & top_partials_child2,
         unsigned int & merged_allele_count,
         std::vector<double> & merged_pattern_probs) {
+    // Entries (n, r) of a partials vector are at n(n+1)/2-1+r for
+    // 1 <= n <= allele count, 0 <= r <= n
+    const std::size_t size1 = (((std::size_t)allele_count_child1 + 1) * ((std::size_t)allele_count_child1 + 2)) / 2 - 1;
+    const std::size_t size2 = (((std::size_t)allele_count_child2 + 1) * ((std::size_t)allele_count_child2 + 2)) / 2 - 1;
+    if ((top_partials_child1.size() < size1) || (top_partials_child2.size() < size2)) {
+        std::ostringstream message;
+        message << "merge_top_of_branch_partials(): partials of "
+                << top_partials_child1.size() << " and "
+                << top_partials_child2.size() << " values are too short for "
+                << allele_count_child1 << " and " << allele_count_child2
+                << " alleles";
+        throw EcoevolityError(message.str());
+    }
+    double * const f1 = top_partials_child1.data();
+    double * const f2 = top_partials_child2.data();
+
     for (unsigned int n = 1; n <= allele_count_child1; ++n) {
+        double * const row = f1 + ((n*(n+1))/2) - 1;
         double b_nr = 1.0;
         for (unsigned int r = 0; r <= n; ++r) {
-            top_partials_child1.at(((n*(n+1))/2)-1+r) *= b_nr;
+            row[r] *= b_nr;
             b_nr *= ((double)n - r)/(r+1);
         }
     }
 
     for (unsigned int n = 1; n <= allele_count_child2; ++n) {
+        double * const row = f2 + ((n*(n+1))/2) - 1;
         double b_nr = 1.0;
         for (unsigned int r = 0; r <= n; ++r) {
-            top_partials_child2.at(((n*(n+1))/2)-1+r) *= b_nr;
+            row[r] *= b_nr;
             b_nr *= ((double)n - r)/(r+1);
         }
     }
@@ -192,25 +210,31 @@ void merge_top_of_branch_partials(
     merged_pattern_probs.assign(
             ((((allele_count + 1) * (allele_count + 2))/2) - 1),
             0);
+    double * const merged = merged_pattern_probs.data();
+    // Each output element still gathers its terms in (n1, r1, n2, r2) order.
     for (unsigned int n1 = 1; n1 <= allele_count_child1; ++n1) {
+        const double * const row1 = f1 + (n1*(n1+1)/2) - 1;
         for (unsigned int r1 = 0; r1 <= n1; ++r1) {
-            double f11 = top_partials_child1.at(n1*(n1+1)/2-1+r1);
+            const double f11 = row1[r1];
             for (unsigned int n2 = 1; n2 <= allele_count_child2; ++n2) {
+                const double * const row2 = f2 + (n2*(n2+1)/2) - 1;
+                double * const out = merged + ((n1+n2)*(n1+n2+1)/2) - 1 + r1;
                 for (unsigned int r2 = 0; r2 <= n2; ++r2) {
-                    merged_pattern_probs.at((n1+n2)*(n1+n2+1)/2-1+(r1+r2)) += f11 * top_partials_child2.at(n2*(n2+1)/2-1+r2);
+                    out[r2] += f11 * row2[r2];
                 }
             }
         }
     }
 
     for (unsigned int n = 1; n <= allele_count; ++n) {
+        double * const row = merged + (n*(n+1)/2) - 1;
         double b_nr = 1.0;
         for (unsigned int r = 0; r <= n; ++r) {
-            double f_nr = merged_pattern_probs.at(n*(n+1)/2-1+r);
+            double f_nr = row[r];
             f_nr /= b_nr;
             // TODO: better way to fix this?
             f_nr = std::max(f_nr, 0.0);
-            merged_pattern_probs.at(n*(n+1)/2-1+r) = f_nr;
+            row[r] = f_nr;
             b_nr *= ((double)n - r)/(r+1);
 
         }
