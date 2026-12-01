@@ -172,7 +172,7 @@ class AbstractMatrix {
  * the branch length; they never depend on the vector being solved for, nor
  * on the size of Q, so the factors for a smaller allele count are a prefix
  * of those for a larger one. Every site pattern at a node solves with the
- * same rates and the same 12 offsets, so the first pattern computes them
+ * same rates and the same 6 offsets, so the first pattern computes them
  * here and the others reuse them, extending them when a pattern has more
  * alleles at the node (missing data). This is like factorising a matrix
  * once and back-substituting for many right-hand sides.
@@ -188,9 +188,10 @@ class QMatrixSolveCache {
         double v_ = 0.0;
         double population_size_ = 0.0;
         double time_ = 0.0;
-        // One slot per offset; a branch uses at most 12 (one per pole of the
-        // rational approximation in MatrixExponentiator). Slot storage is
-        // kept when the inputs change, so a node reuses its allocations.
+        // One slot per offset; a branch uses at most 6 (one per conjugate
+        // pair of poles of the rational approximation in
+        // MatrixExponentiator). Slot storage is kept when the inputs change,
+        // so a node reuses its allocations.
         unsigned int number_of_slots_ = 0;
         std::vector<Complex> offsets_;
         // Blocks 1..factored_blocks_[slot] are computed. Block n of a slot
@@ -203,11 +204,11 @@ class QMatrixSolveCache {
         // Memory budget per node: the tables hold two Complex per entry of
         // the pattern matrix per slot, so they grow with the square of the
         // allele count. Branches whose tables would exceed the budget, and
-        // any offset beyond the 12 slots, solve uncached. Tables are
+        // any offset beyond the 6 slots, solve uncached. Tables are
         // allocated exactly, so the budget caps their allocated bytes. With
-        // 12 slots it admits up to 72 alleles.
-        static const unsigned int max_slots_ = 12;
-        static const std::size_t max_bytes_ = 1 << 20;
+        // 6 slots it admits up to 72 alleles.
+        static const unsigned int max_slots_ = 6;
+        static const std::size_t max_bytes_ = 1 << 19;
 
         static bool fits_budget(unsigned int n) {
             const std::size_t entries = ((((std::size_t)n + 1) * ((std::size_t)n + 2)) / 2) - 1;
@@ -251,7 +252,7 @@ class QMatrix : public AbstractMatrix {
         double coalescence_rate_;
         unsigned int n_;
         // Scratch for the complex solve and its central blocks, sized on first use and reused
-        // by every solve on this matrix (12 per matrix exponential). Every
+        // by every solve on this matrix (6 per matrix exponential). Every
         // element is written before it is read, so reuse changes no result.
         std::vector<Complex> solve_xn_;
         std::vector<Complex> solve_yn_;
@@ -1256,6 +1257,8 @@ class QMatrix : public AbstractMatrix {
 class MatrixExponentiator {
     private:
         const static int CF_DEG_ = 12;
+        // Solves per exponential: the poles come in conjugate pairs
+        const static unsigned int CF_SOLVES_ = CF_DEG_ / 2;
         const std::array<double, 12> ci_real_ { {
                 0.000818433612497,
                 -0.068571505514864,
@@ -1318,6 +1321,21 @@ class MatrixExponentiator {
         // Default constructor
         MatrixExponentiator() { }
 
+        /**
+         * Whether pole i and pole CF_DEG_ - 1 - i are exact conjugates in
+         * every bit, the property that lets one solve serve both.
+         */
+        bool has_exact_conjugate_poles() const {
+            for (unsigned int i = 0; i < CF_SOLVES_; ++i) {
+                const unsigned int k = this->CF_DEG_ - 1 - i;
+                if ((this->zi_real_.at(i) != this->zi_real_.at(k)) ||
+                        (this->zi_imag_.at(i) != -this->zi_imag_.at(k))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         std::vector<double> cf_expmvCOMPLEX(
                 double time,
                 AbstractMatrix& A,
@@ -1329,7 +1347,7 @@ class MatrixExponentiator {
                 return w;
             }
 
-            std::vector<Complex> xc (n, Complex());
+            std::vector< std::vector<Complex> > solutions (CF_SOLVES_, std::vector<Complex>(n, Complex()));
             std::vector<Complex> wc (n, Complex());
             std::vector<Complex> vc (n, Complex());
 
@@ -1349,13 +1367,26 @@ class MatrixExponentiator {
                     wc.at(i).im_ = 0.0;
                 }
 
-                for (unsigned int i = 0; i < this->CF_DEG_; ++i) {
+                // Poles CF_SOLVES_..CF_DEG_-1 are the exact conjugates of
+                // poles CF_SOLVES_-1..0, and A and the input are real, so
+                // the solve at a conjugate pole is the conjugate of the solve
+                // at its partner, bit for bit; solve only the first half.
+                for (unsigned int i = 0; i < CF_SOLVES_; ++i) {
                     Complex offset = Complex(-this->zi_real_.at(i) / stepsize, -this->zi_imag_.at(i) / stepsize);
-                    A.solve(vc, offset, xc);
+                    A.solve(vc, offset, solutions[i]);
                     Complex c_i = Complex(this->ci_real_.at(i), this->ci_imag_.at(i));
 
                     for (unsigned int j = 1; j < n; ++j) {
-                        wc.at(j).muladd(c_i, xc.at(j));
+                        wc.at(j).muladd(c_i, solutions[i].at(j));
+                    }
+                }
+                // The rest, still added in the original order
+                for (unsigned int i = CF_SOLVES_; i < this->CF_DEG_; ++i) {
+                    const std::vector<Complex> & partner = solutions[this->CF_DEG_ - 1 - i];
+                    Complex c_i = Complex(this->ci_real_.at(i), this->ci_imag_.at(i));
+
+                    for (unsigned int j = 1; j < n; ++j) {
+                        wc.at(j).muladd(c_i, Complex(partner.at(j).re_, -partner.at(j).im_));
                     }
                 }
             }
@@ -1477,7 +1508,7 @@ class MatrixExponentiator {
                 return;
             }
             const unsigned int n = xs[0]->get_pattern_prob_matrix().size() + 1;
-            std::vector<Complex> xc (n * L, Complex());
+            std::vector< std::vector<Complex> > solutions (CF_SOLVES_, std::vector<Complex>(n * L, Complex()));
             std::vector<Complex> wc (n * L, Complex());
             std::vector<Complex> vc (n * L, Complex());
 
@@ -1502,13 +1533,26 @@ class MatrixExponentiator {
                     wc[i].im_ = 0.0;
                 }
 
-                for (unsigned int i = 0; i < this->CF_DEG_; ++i) {
+                // Poles CF_SOLVES_..CF_DEG_-1 are the exact conjugates of
+                // poles CF_SOLVES_-1..0, and Q and the input are real, so
+                // the solve at a conjugate pole is the conjugate of the solve
+                // at its partner, bit for bit; solve only the first half.
+                for (unsigned int i = 0; i < CF_SOLVES_; ++i) {
                     Complex offset = Complex(-this->zi_real_.at(i) / stepsize, -this->zi_imag_.at(i) / stepsize);
-                    Q.solve_lanes(vc, offset, xc);
+                    Q.solve_lanes(vc, offset, solutions[i]);
                     Complex c_i = Complex(this->ci_real_.at(i), this->ci_imag_.at(i));
 
                     for (unsigned int j = L; j < n * L; ++j) {
-                        wc[j].muladd(c_i, xc[j]);
+                        wc[j].muladd(c_i, solutions[i][j]);
+                    }
+                }
+                // The rest, still added in the original order
+                for (unsigned int i = CF_SOLVES_; i < this->CF_DEG_; ++i) {
+                    const std::vector<Complex> & partner = solutions[this->CF_DEG_ - 1 - i];
+                    Complex c_i = Complex(this->ci_real_.at(i), this->ci_imag_.at(i));
+
+                    for (unsigned int j = L; j < n * L; ++j) {
+                        wc[j].muladd(c_i, Complex(partner[j].re_, -partner[j].im_));
                     }
                 }
             }
