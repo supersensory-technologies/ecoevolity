@@ -510,6 +510,178 @@ TEST_CASE("Testing the root conditionals shared by patterns match computing them
 
 namespace {
 
+// merge_top_of_branch_partials() as it was before its loop was rewritten
+// with raw pointers: checked indexing, the same statements
+void reference_merge_top_of_branch_partials(
+        const unsigned int allele_count_child1,
+        const unsigned int allele_count_child2,
+        std::vector<double> & top_partials_child1,
+        std::vector<double> & top_partials_child2,
+        unsigned int & merged_allele_count,
+        std::vector<double> & merged_pattern_probs) {
+    for (unsigned int n = 1; n <= allele_count_child1; ++n) {
+        double b_nr = 1.0;
+        for (unsigned int r = 0; r <= n; ++r) {
+            top_partials_child1.at(((n*(n+1))/2)-1+r) *= b_nr;
+            b_nr *= ((double)n - r)/(r+1);
+        }
+    }
+
+    for (unsigned int n = 1; n <= allele_count_child2; ++n) {
+        double b_nr = 1.0;
+        for (unsigned int r = 0; r <= n; ++r) {
+            top_partials_child2.at(((n*(n+1))/2)-1+r) *= b_nr;
+            b_nr *= ((double)n - r)/(r+1);
+        }
+    }
+
+    unsigned int allele_count = allele_count_child1 + allele_count_child2;
+    merged_pattern_probs.assign(
+            ((((allele_count + 1) * (allele_count + 2))/2) - 1),
+            0);
+    for (unsigned int n1 = 1; n1 <= allele_count_child1; ++n1) {
+        for (unsigned int r1 = 0; r1 <= n1; ++r1) {
+            double f11 = top_partials_child1.at(n1*(n1+1)/2-1+r1);
+            for (unsigned int n2 = 1; n2 <= allele_count_child2; ++n2) {
+                for (unsigned int r2 = 0; r2 <= n2; ++r2) {
+                    merged_pattern_probs.at((n1+n2)*(n1+n2+1)/2-1+(r1+r2)) += f11 * top_partials_child2.at(n2*(n2+1)/2-1+r2);
+                }
+            }
+        }
+    }
+
+    for (unsigned int n = 1; n <= allele_count; ++n) {
+        double b_nr = 1.0;
+        for (unsigned int r = 0; r <= n; ++r) {
+            double f_nr = merged_pattern_probs.at(n*(n+1)/2-1+r);
+            f_nr /= b_nr;
+            f_nr = std::max(f_nr, 0.0);
+            merged_pattern_probs.at(n*(n+1)/2-1+r) = f_nr;
+            b_nr *= ((double)n - r)/(r+1);
+
+        }
+    }
+    merged_allele_count = allele_count;
+}
+
+// merge_child_partials() on top of the reference merge
+BiallelicPatternProbabilityMatrix reference_merge_child_partials(
+        const std::vector<const BiallelicPatternProbabilityMatrix *>& child_top_partials) {
+    std::vector<unsigned int> with_alleles;
+    for (unsigned int i = 0; i < child_top_partials.size(); ++i) {
+        if (child_top_partials.at(i)->get_allele_count() > 0) {
+            with_alleles.push_back(i);
+        }
+    }
+    if (with_alleles.size() < 1) {
+        return BiallelicPatternProbabilityMatrix(0, 0);
+    }
+    if (with_alleles.size() == 1) {
+        return BiallelicPatternProbabilityMatrix(*child_top_partials.at(with_alleles.at(0)));
+    }
+    unsigned int merged_allele_count = child_top_partials.at(with_alleles.at(0))->get_allele_count();
+    std::vector<double> merged = child_top_partials.at(with_alleles.at(0))->get_pattern_prob_matrix();
+    for (unsigned int i = 1; i < with_alleles.size(); ++i) {
+        std::vector<double> probs1 = merged;
+        unsigned int count1 = merged_allele_count;
+        unsigned int count2 = child_top_partials.at(with_alleles.at(i))->get_allele_count();
+        std::vector<double> probs2 = child_top_partials.at(with_alleles.at(i))->get_pattern_prob_matrix();
+        reference_merge_top_of_branch_partials(count1, count2, probs1, probs2,
+                merged_allele_count, merged);
+    }
+    return BiallelicPatternProbabilityMatrix(merged_allele_count, merged);
+}
+
+bool same_vector_bits(const std::vector<double> & a, const std::vector<double> & b) {
+    return (a.size() == b.size()) &&
+            (a.empty() || (std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0));
+}
+
+// Every kernel this CPU has merges exactly as the
+// checked-indexing reference does, in the merged vector, the count and the
+// children's in-place scaled partials
+void require_merge_matches_reference(
+        const unsigned int a1,
+        const unsigned int a2,
+        const std::vector<double> & p1,
+        const std::vector<double> & p2) {
+    std::vector<double> expected1 = p1;
+    std::vector<double> expected2 = p2;
+    std::vector<double> expected_merged(3, 7.0);
+    unsigned int expected_count = 0;
+    reference_merge_top_of_branch_partials(a1, a2, expected1, expected2,
+            expected_count, expected_merged);
+
+    std::vector<double> first_merged;
+    std::vector<double> first1;
+    std::vector<double> first2;
+    bool have_first = false;
+    for (const kernel_dispatch::Kernel & kernel : kernel_dispatch::available_kernels()) {
+        std::vector<double> got1 = p1;
+        std::vector<double> got2 = p2;
+        std::vector<double> got_merged(5, 3.0);
+        unsigned int got_count = 0;
+        merge_top_of_branch_partials(a1, a2, got1, got2, got_count, got_merged, kernel);
+        INFO("kernel " << kernel.name() << ", " << a1 << " and " << a2 << " alleles");
+        REQUIRE(got_count == expected_count);
+        REQUIRE(same_vector_bits(got_merged, expected_merged));
+        REQUIRE(same_vector_bits(got1, expected1));
+        REQUIRE(same_vector_bits(got2, expected2));
+        // and every kernel gives the bits of every other, not only the reference's
+        if (have_first) {
+            REQUIRE(same_vector_bits(got_merged, first_merged));
+            REQUIRE(same_vector_bits(got1, first1));
+            REQUIRE(same_vector_bits(got2, first2));
+        }
+        else {
+            first_merged = got_merged;
+            first1 = got1;
+            first2 = got2;
+            have_first = true;
+        }
+    }
+}
+
+std::vector<double> random_partials(
+        const unsigned int allele_count,
+        unsigned int & state,
+        const unsigned int kind) {
+    std::vector<double> probs(((allele_count + 1) * (allele_count + 2)) / 2 - 1);
+    for (double & x : probs) {
+        x = pseudo_random(state, 0.0, 1.0);
+        if (kind == 1) {
+            // numerical error leaves small negatives, and zeros
+            const double y = pseudo_random(state, 0.0, 1.0);
+            if (y < 0.2) {
+                x = -x * 1e-12;
+            }
+            else if (y < 0.4) {
+                x = 0.0;
+            }
+        }
+        else if (kind == 2) {
+            x *= 1e-200;
+        }
+    }
+    if (kind == 3 && ! probs.empty()) {
+        probs.at(probs.size() / 3) = std::numeric_limits<double>::quiet_NaN();
+    }
+    else if (kind == 4 && ! probs.empty()) {
+        probs.at(probs.size() / 2) = std::numeric_limits<double>::infinity();
+    }
+    else if (kind == 5) {
+        // large enough that scaling by the binomials overflows
+        for (std::size_t i = 0; i < probs.size(); i += 5) {
+            probs.at(i) *= 1e305;
+        }
+    }
+    return probs;
+}
+
+} // namespace
+
+namespace {
+
 // Exact doubles, written as hex strings (C99 hex floats, read by strtod);
 // the arithmetic of the likelihood is plain IEEE multiplies, adds and
 // divides in a fixed order, so these are the same on every compiler and
@@ -527,7 +699,7 @@ TEST_CASE("Testing a merge and a matrix exponential against fixed bits",
     // a build that fuses multiplies and adds (no -ffp-contract=off) would
     // pass them all with different numbers. These expected values were
     // produced with -ffp-contract=off and are checked on arm64 (Clang) and
-    // x86-64 (GCC).
+    // x86-64 (GCC), every merge kernel included.
     SECTION("Testing the merge of a 4- and a 3-allele branch") {
         static const char * const expected_text[] = {
     "0x0p+0", "0x0p+0", "0x1.d41d41d41d41dp-7",
@@ -551,16 +723,19 @@ TEST_CASE("Testing a merge and a matrix exponential against fixed bits",
         for (unsigned int i = 0; i < top2.size(); ++i) {
             top2.at(i) = 0.3 / (i + 7.0);
         }
-        std::vector<double> p1 = top1;
-        std::vector<double> p2 = top2;
-        std::vector<double> merged;
-        unsigned int allele_count = 0;
-        merge_top_of_branch_partials(4, 3, p1, p2, allele_count, merged);
-        REQUIRE(allele_count == 7);
-        REQUIRE(merged.size() == 35);
-        for (unsigned int i = 0; i < merged.size(); ++i) {
-            INFO("entry " << i);
-            REQUIRE(same_bits(merged.at(i), hex_double(expected_text[i])));
+        for (const kernel_dispatch::Kernel & kernel : kernel_dispatch::available_kernels()) {
+            std::vector<double> p1 = top1;
+            std::vector<double> p2 = top2;
+            std::vector<double> merged;
+            unsigned int allele_count = 0;
+            merge_top_of_branch_partials(4, 3, p1, p2, allele_count, merged, kernel);
+            INFO("kernel " << kernel.name());
+            REQUIRE(allele_count == 7);
+            REQUIRE(merged.size() == 35);
+            for (unsigned int i = 0; i < merged.size(); ++i) {
+                INFO("entry " << i);
+                REQUIRE(same_bits(merged.at(i), hex_double(expected_text[i])));
+            }
         }
     }
 
@@ -587,6 +762,109 @@ TEST_CASE("Testing a merge and a matrix exponential against fixed bits",
             for (unsigned int i = 0; i < 14; ++i) {
                 INFO("entry " << i << ", round " << round);
                 REQUIRE(same_bits(top.get_pattern_prob_matrix().at(i), hex_double(expected_text[i])));
+            }
+        }
+    }
+}
+
+TEST_CASE("Testing the merge of two branches' partials matches the checked-indexing loop",
+        "[likelihood]") {
+
+    SECTION("Testing allele counts 0 to 80 for both children, with edge values") {
+        unsigned int state = 99;
+        std::vector<unsigned int> counts;
+        for (unsigned int n = 0; n <= 80; ++n) {
+            counts.push_back(n);
+        }
+        for (unsigned int a1 : counts) {
+            for (unsigned int a2 : counts) {
+                // every small pair, and a spread of larger ones
+                if (((a1 > 12) || (a2 > 12)) && (((a1 * 7 + a2 * 3) % 11) != 0)) {
+                    continue;
+                }
+                const unsigned int kind = (a1 + 2 * a2) % 6;
+                require_merge_matches_reference(a1, a2, random_partials(a1, state, kind),
+                        random_partials(a2, state, (kind + 1) % 6));
+            }
+        }
+    }
+
+    SECTION("Testing every pair up to 48 alleles, whose rows fit the vector kernels' registers or not") {
+        unsigned int state = 7;
+        for (unsigned int a1 = 0; a1 <= 48; ++a1) {
+            for (unsigned int a2 = 0; a2 <= 48; ++a2) {
+                if ((a1 + a2) < 20) {
+                    continue;
+                }
+                if (((a1 * 5 + a2) % 4) != 0) {
+                    continue;
+                }
+                require_merge_matches_reference(a1, a2, random_partials(a1, state, 0),
+                        random_partials(a2, state, 0));
+            }
+        }
+    }
+
+    SECTION("Testing counts that fill several vectors, several rows of registers, and the binomial table's limit") {
+        unsigned int state = 5;
+        const unsigned int pairs[][2] = {
+            {60, 60}, {80, 80}, {79, 81}, {100, 3}, {3, 100}, {1, 150}, {150, 1},
+            {255, 1}, {1, 255}, {250, 6}, {2, 255}, {255, 2}, {200, 1},
+            {120, 8}, {8, 130}, {140, 40}};
+        for (const auto & pair : pairs) {
+            // The reference is cubic in the counts' squares, so skip the
+            // largest pairs for the kinds that are not worth a second run
+            const unsigned int kinds = ((pair[0] * pair[1]) > 4000) ? 1 : 6;
+            for (unsigned int kind = 0; kind < kinds; ++kind) {
+                require_merge_matches_reference(pair[0], pair[1], random_partials(pair[0], state, kind),
+                        random_partials(pair[1], state, (kind + 1) % 6));
+            }
+        }
+    }
+
+    SECTION("Testing partials too short for the allele counts are refused") {
+        std::vector<double> p1(((3 + 1) * (3 + 2)) / 2 - 1, 0.5);
+        std::vector<double> p2(((2 + 1) * (2 + 2)) / 2 - 2, 0.5);
+        std::vector<double> merged;
+        unsigned int count = 0;
+        REQUIRE_THROWS_AS(merge_top_of_branch_partials(3, 2, p1, p2, count, merged), EcoevolityError);
+        p2.push_back(0.5);
+        p1.pop_back();
+        REQUIRE_THROWS_AS(merge_top_of_branch_partials(3, 2, p1, p2, count, merged), EcoevolityError);
+    }
+
+    SECTION("Testing polytomies, missing children and dominant markers through real branch partials") {
+        const double us[] = {1.0, 0.8};
+        const double vs[] = {1.0, 1.4};
+        const unsigned int leaf_counts[][5] = {
+            {3, 2, 4, 1, 0}, {0, 0, 5, 0, 0}, {0, 0, 0, 0, 0}, {10, 7, 0, 12, 9},
+            {1, 1, 1, 1, 1}, {20, 0, 14, 8, 0}, {30, 25, 0, 0, 3}};
+        unsigned int variant = 0;
+        for (unsigned int dominant = 0; dominant < 2; ++dominant) {
+            for (unsigned int rate = 0; rate < 2; ++rate) {
+                for (const auto & counts : leaf_counts) {
+                    ++variant;
+                    // a polytomy of up to five children, each a leaf behind a branch
+                    std::vector<BiallelicPatternProbabilityMatrix> tops;
+                    QMatrixSolveCache solve_cache;
+                    for (unsigned int i = 0; i < 5; ++i) {
+                        const unsigned int red = (counts[i] * ((variant + i) % 3)) / 2;
+                        BiallelicPatternProbabilityMatrix leaf = get_leaf_partials(red, counts[i], dominant == 1);
+                        tops.push_back(get_top_of_branch_partials(leaf,
+                                0.003 + 0.002 * i, 0.05 + 0.01 * i,
+                                us[rate], vs[rate], 1.0, 2.0, solve_cache));
+                    }
+                    for (unsigned int number_of_children = 1; number_of_children <= 5; ++number_of_children) {
+                        std::vector<const BiallelicPatternProbabilityMatrix *> children;
+                        for (unsigned int i = 0; i < number_of_children; ++i) {
+                            children.push_back(&tops.at(i));
+                        }
+                        const BiallelicPatternProbabilityMatrix expected = reference_merge_child_partials(children);
+                        const BiallelicPatternProbabilityMatrix got = merge_child_partials(children);
+                        REQUIRE(got.get_allele_count() == expected.get_allele_count());
+                        REQUIRE(same_vector_bits(got.get_pattern_prob_matrix(), expected.get_pattern_prob_matrix()));
+                    }
+                }
             }
         }
     }

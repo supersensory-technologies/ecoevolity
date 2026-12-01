@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <sstream>
 #include <string>
 
 #include "likelihood.hpp"
@@ -35,20 +36,34 @@ std::string get_arithmetic_fingerprint(const kernel_dispatch::Kernel & kernel) {
         hash.update(reinterpret_cast<const char *>(&x), sizeof(x));
     };
     // The merge of the partials of a branch with 4 alleles and one with 3
-    // (pinned by test/test_likelihood.cpp)
-    std::vector<double> top1(14);
-    std::vector<double> top2(9);
-    for (unsigned int i = 0; i < top1.size(); ++i) {
-        top1.at(i) = 1.0 / (i + 3.0);
-    }
-    for (unsigned int i = 0; i < top2.size(); ++i) {
-        top2.at(i) = 0.3 / (i + 7.0);
-    }
-    std::vector<double> merged;
-    unsigned int merged_allele_count = 0;
-    merge_top_of_branch_partials(4, 3, top1, top2, merged_allele_count, merged);
-    for (double x : merged) {
-        add(x);
+    // (pinned by test/test_likelihood.cpp), and of larger ones, which fill the
+    // widest vectors of the merge kernels, through the kernel given and
+    // through the scalar kernel, whose code the likelihood also takes beyond
+    // 256 alleles and for partials that are not finite
+    const unsigned int merge_allele_counts[2][2] = {{4, 3}, {13, 10}};
+    const kernel_dispatch::Kernel scalar_kernel =
+            kernel_dispatch::Kernel::resolve(kernel_dispatch::KernelKind::scalar);
+    for (const auto & counts : merge_allele_counts) {
+        for (const kernel_dispatch::Kernel * merge_kernel : {&kernel, &scalar_kernel}) {
+            const std::size_t size1 = (((std::size_t)counts[0] + 1) * ((std::size_t)counts[0] + 2)) / 2 - 1;
+            const std::size_t size2 = (((std::size_t)counts[1] + 1) * ((std::size_t)counts[1] + 2)) / 2 - 1;
+            std::vector<double> top1(size1);
+            std::vector<double> top2(size2);
+            for (unsigned int i = 0; i < top1.size(); ++i) {
+                top1.at(i) = 1.0 / (i + 3.0);
+            }
+            for (unsigned int i = 0; i < top2.size(); ++i) {
+                top2.at(i) = 0.3 / (i + 7.0);
+            }
+            std::vector<double> merged;
+            unsigned int merged_allele_count = 0;
+            merge_top_of_branch_partials(
+                    counts[0], counts[1], top1, top2, merged_allele_count, merged,
+                    *merge_kernel);
+            for (double x : merged) {
+                add(x);
+            }
+        }
     }
     // The matrix exponential as the likelihood takes it: expQTtx_patterns()
     // with a solve cache and the kernel given, for patterns of two allele
@@ -315,54 +330,490 @@ void get_top_of_branch_partials_for_patterns(
     }
 }
 
+// The vector kernels hold FMA-capable code (the avx512 kernel is compiled for a
+// target with FMA), so on x86-64 this file must be compiled with
+// -ffp-contract=off: one binary picks its kernel by the CPU at run time, and a
+// kernel free to fuse would give results that depend on the CPU, so a
+// checkpoint could not be resumed on another one. CMake does that, and defines
+// ECOEVOLITY_X86_KERNELS_UNFUSED, whatever flags the user adds
+// (cmake/modules/StrictX86Kernels.cmake); any other way of building this file
+// for x86 or x86-64 stops here.
+#if defined(ECOEVOLITY_KERNEL_X86_TARGET) && ! defined(ECOEVOLITY_X86_KERNELS_UNFUSED)
+#error "likelihood.cpp has to be compiled with -ffp-contract=off and ECOEVOLITY_X86_KERNELS_UNFUSED defined on x86 and x86-64; CMake does both for GCC, Clang and Apple Clang (cmake/modules/StrictX86Kernels.cmake), so build with CMake or pass both yourself"
+#endif
+
+// Merging two children's partials (see merge_top_of_branch_partials()).
+//
+// The convolution is the hot loop of the likelihood. Every kernel below does
+// exactly the reference's floating-point operations, in the reference's order
+// for every output element: the output (n, r) gathers its terms
+// f1(n1, r1) * f2(n2, r2), n1 + n2 = n, r1 + r2 = r, in order of n1, then r1,
+// one multiply and one add each, never fused or reassociated. A resumed chain
+// recomputes its likelihood and compares it with the saved one, so the kernels
+// have to agree to the bit.
+//
+// "Never fused" is a property of the build. On x86-64 it is always so (see
+// above). Elsewhere it holds with -ffp-contract=off: a default arm64 build
+// lets the compiler fuse the multiply and the add into one FMA (GCC across
+// statements, Clang within an expression; arm64 always has FMA), which rounds
+// once and so changes the last bits (not the model or the statistics). The
+// scalar and the vector paths are the same operations in different code, so
+// the compiler can fuse them differently, and in such a build the kernels can
+// give different last bits (a checkpoint says which, in its arithmetic
+// fingerprint). Nothing here calls the C library's log or exp.
+//
+// The vector kernels hold a whole output row n in registers and, for each
+// (n1, n2), run over the shorter child's entries s once: the lanes are
+// consecutive output entries and the child's entry is broadcast against a
+// shifted load of the longer child's row (multiplication commutes exactly).
+// Lanes that have no term for an entry load zero padding, and adding the
+// resulting +-0.0 to an accumulator that is never -0.0 changes nothing, but
+// only while every partial is finite; otherwise the scalar kernel runs.
+namespace {
+
+#if defined(ECOEVOLITY_KERNEL_VECTORS)
+#define ECOEVOLITY_MERGE_INLINE inline __attribute__((always_inline))
+#define ECOEVOLITY_RESTRICT __restrict
+#else
+#define ECOEVOLITY_RESTRICT
+#endif
+
+// Largest total allele count served by the binomial table and the vector
+// kernels; larger merges recompute the binomials row by row and take the
+// scalar kernel
+const unsigned int merge_table_max_allele_count = 256;
+
+// Index of entry (n, 0) of a partials vector, n >= 1
+inline std::size_t merge_row_index(const std::size_t n) {
+    return ((n * (n + 1)) / 2) - 1;
+}
+
+// b(n, r), computed as the reference computes it, laid out like a partials
+// vector, with trailing ones so that vector loads may run past the last row
+struct MergeBinomials {
+    std::vector<double> values;
+    MergeBinomials() : values(merge_row_index(merge_table_max_allele_count + 1) + 64, 1.0) {
+        for (unsigned int n = 1; n <= merge_table_max_allele_count; ++n) {
+            double b_nr = 1.0;
+            for (unsigned int r = 0; r <= n; ++r) {
+                values[merge_row_index(n) + r] = b_nr;
+                b_nr *= ((double)n - r)/(r+1);
+            }
+        }
+    }
+};
+
+const double * merge_binomials() {
+    static const MergeBinomials binomials;
+    return binomials.values.data();
+}
+
+// True if every value is finite
+bool merge_all_finite(const double * values, const std::size_t size) {
+    std::uint64_t non_finite = 0;
+    for (std::size_t i = 0; i < size; ++i) {
+        std::uint64_t bits;
+        std::memcpy(&bits, values + i, sizeof(bits));
+        non_finite |= (((bits >> 52) & 0x7ff) == 0x7ff);
+    }
+    return non_finite == 0;
+}
+
+// The reference loop nest, with hoisted row bases. The innermost loop needs
+// restrict-qualified pointers to vectorise (merged and the children never alias).
+void merge_convolve_scalar(
+        const double * const ECOEVOLITY_RESTRICT f1,
+        const unsigned int allele_count1,
+        const double * const ECOEVOLITY_RESTRICT f2,
+        const unsigned int allele_count2,
+        double * const ECOEVOLITY_RESTRICT merged) {
+    for (unsigned int n1 = 1; n1 <= allele_count1; ++n1) {
+        const double * const row1 = f1 + merge_row_index(n1);
+        for (unsigned int r1 = 0; r1 <= n1; ++r1) {
+            const double f11 = row1[r1];
+            for (unsigned int n2 = 1; n2 <= allele_count2; ++n2) {
+                const double * const row2 = f2 + merge_row_index(n2);
+                double * const out = merged + merge_row_index(n1 + n2) + r1;
+                for (unsigned int r2 = 0; r2 <= n2; ++r2) {
+                    out[r2] += f11 * row2[r2];
+                }
+            }
+        }
+    }
+}
+
+typedef void (*MergeConvolveFunction)(
+        const double *, unsigned int, const double *, unsigned int,
+        const double *, double *);
+
+#if defined(ECOEVOLITY_KERNEL_VECTORS)
+
+// The vector kernels return vectors only from functions that are always
+// inlined into a caller of the same target; GCC warns about the ABI anyway
+#if defined(__GNUC__) && ! defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpsabi"
+#endif
+
+template <int W>
+struct MergeVector {
+    typedef double D __attribute__((vector_size(8 * W)));
+    typedef long long I __attribute__((vector_size(8 * W)));
+};
+
+template <int W>
+ECOEVOLITY_MERGE_INLINE typename MergeVector<W>::D merge_load(const double * p) {
+    typename MergeVector<W>::D v;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+template <int W>
+ECOEVOLITY_MERGE_INLINE void merge_store(double * p, const typename MergeVector<W>::D v) {
+    std::memcpy(p, &v, sizeof(v));
+}
+
+// Rows of the padded copies of a child's partials: row n starts at
+// merge_padded_row(n, gap) and has `gap` zeros before and after it (shared
+// with the neighbouring rows)
+inline std::size_t merge_padded_row(const std::size_t n, const std::size_t gap) {
+    return (n * gap) + ((n * (n - 1)) / 2) + (n - 1);
+}
+
+inline std::size_t merge_padded_size(const std::size_t allele_count, const std::size_t gap) {
+    return (allele_count == 0) ? gap : (merge_padded_row(allele_count, gap) + allele_count + 1 + gap);
+}
+
+// Everything needed to compute W * GROUPS consecutive entries of row n of the
+// merged partials, starting at entry first
+struct MergeRow {
+    const double * f1;
+    const double * padded1;
+    const double * f2;
+    const double * padded2;
+    std::size_t gap;
+    int n1_first;
+    int n1_last;
+    int n;
+    int first;
+    int lanes;
+    const double * binomials;
+    double * out;
+};
+
+// For each of `steps` entries s of the shorter child's row (s_values points
+// at the first, and moves on by STEP), in turn: acc[g] += s * the W entries
+// at shifted + g * W of the longer child's padded row (shifted moves the
+// other way by STEP)
+template <int W, int GROUPS, int STEP>
+ECOEVOLITY_MERGE_INLINE void merge_run(
+        typename MergeVector<W>::D * const acc,
+        const double * s_values,
+        const double * shifted,
+        const int steps) {
+    typedef typename MergeVector<W>::D D;
+    // x - 0.0 is x for every x; GCC turns this into one broadcast, which
+    // an element-wise initialiser or a helper function does not
+    const D no_change = {};
+    for (int k = steps; k > 0; --k) {
+        const D broadcast = *s_values - no_change;
+        for (int g = 0; g < GROUPS; ++g) {
+            acc[g] = acc[g] + (broadcast * merge_load<W>(shifted + (g * W)));
+        }
+        s_values += STEP;
+        shifted -= STEP;
+    }
+}
+
+template <int W, int GROUPS>
+ECOEVOLITY_MERGE_INLINE void merge_row_vector(const MergeRow & row) {
+    typedef typename MergeVector<W>::D D;
+    typedef typename MergeVector<W>::I I;
+    const D zero = {};
+    D acc[GROUPS];
+    for (int g = 0; g < GROUPS; ++g) {
+        acc[g] = zero;
+    }
+    for (int n1 = row.n1_first; n1 <= row.n1_last; ++n1) {
+        const int n2 = row.n - n1;
+        // Run over the shorter child's entries s (r1 up, or r2 down: either
+        // way r1 ascends for every output entry)
+        const double * s_values;
+        const double * longer;
+        int shorter_max, longer_max, step;
+        if (n1 <= n2) {
+            s_values = row.f1 + merge_row_index(n1);
+            shorter_max = n1;
+            longer = row.padded2 + merge_padded_row(n2, row.gap);
+            longer_max = n2;
+            step = 1;
+        }
+        else {
+            s_values = row.f2 + merge_row_index(n2);
+            shorter_max = n2;
+            longer = row.padded1 + merge_padded_row(n1, row.gap);
+            longer_max = n1;
+            step = -1;
+        }
+        // Entries with no lane that takes a term are left out
+        const int s_low = std::max(0, row.first - longer_max);
+        const int s_high = std::min(shorter_max, row.first + (GROUPS * W) - 1);
+        if (s_low > s_high) {
+            continue;
+        }
+        const int steps = s_high - s_low + 1;
+        if (step > 0) {
+            merge_run<W, GROUPS, 1>(acc, s_values + s_low, longer + row.first - s_low, steps);
+        }
+        else {
+            merge_run<W, GROUPS, -1>(acc, s_values + s_high, longer + row.first - s_high, steps);
+        }
+    }
+    for (int g = 0; g < GROUPS; ++g) {
+        // f_nr /= b_nr; f_nr = std::max(f_nr, 0.0);
+        D f_nr = acc[g] / merge_load<W>(row.binomials + merge_row_index(row.n) + row.first + (g * W));
+        const I negative = (I)(f_nr < zero);
+        f_nr = (D)((I)f_nr & ~negative);
+        const int first = row.first + (g * W);
+        const int valid = std::min(W, row.lanes - first);
+        if (valid >= W) {
+            merge_store<W>(row.out + first, f_nr);
+        }
+        else {
+            double tail[W];
+            merge_store<W>(tail, f_nr);
+            // A loop bounded by valid alone is turned by GCC 12 into a memcpy
+            // whose size it cannot bound (-Warray-bounds on tail)
+            for (int i = 0; i < W; ++i) {
+                if (i < valid) {
+                    row.out[first + i] = tail[i];
+                }
+            }
+        }
+    }
+}
+
+template <int W, int GROUPS_MAX, int GROUPS>
+struct MergeRowDispatch {
+    static ECOEVOLITY_MERGE_INLINE void run(const int groups, const MergeRow & row) {
+        if (groups == GROUPS) {
+            merge_row_vector<W, GROUPS>(row);
+        }
+        else {
+            MergeRowDispatch<W, GROUPS_MAX, GROUPS - 1>::run(groups, row);
+        }
+    }
+};
+template <int W, int GROUPS_MAX>
+struct MergeRowDispatch<W, GROUPS_MAX, 0> {
+    static ECOEVOLITY_MERGE_INLINE void run(const int, const MergeRow &) { }
+};
+
+// Convolve the (finite, binomially scaled) partials of two children with W
+// doubles per vector and up to GROUPS_MAX vectors of one output row in
+// registers; merged receives the final, divided and clamped, values
+template <int W, int GROUPS_MAX>
+ECOEVOLITY_MERGE_INLINE void merge_convolve_vector(
+        const double * const f1,
+        const unsigned int allele_count1,
+        const double * const f2,
+        const unsigned int allele_count2,
+        const double * const binomials,
+        double * const merged) {
+    // The lanes of a row's first group run left of the row by up to one whole
+    // output row, and right of it by as much
+    const std::size_t gap = (GROUPS_MAX * W) - 1;
+    const std::size_t size1 = merge_padded_size(allele_count1, gap);
+    const std::size_t size2 = merge_padded_size(allele_count2, gap);
+    double stack_scratch[8192];
+    std::vector<double> heap_scratch;
+    double * scratch = stack_scratch;
+    if ((size1 + size2) > (sizeof(stack_scratch) / sizeof(double))) {
+        heap_scratch.resize(size1 + size2);
+        scratch = heap_scratch.data();
+    }
+    std::memset(scratch, 0, (size1 + size2) * sizeof(double));
+    double * const padded1 = scratch;
+    double * const padded2 = scratch + size1;
+    for (unsigned int n = 1; n <= allele_count1; ++n) {
+        std::memcpy(padded1 + merge_padded_row(n, gap), f1 + merge_row_index(n), (n + 1) * sizeof(double));
+    }
+    for (unsigned int n = 1; n <= allele_count2; ++n) {
+        std::memcpy(padded2 + merge_padded_row(n, gap), f2 + merge_row_index(n), (n + 1) * sizeof(double));
+    }
+
+    MergeRow row;
+    row.f1 = f1;
+    row.padded1 = padded1;
+    row.f2 = f2;
+    row.padded2 = padded2;
+    row.gap = gap;
+    row.binomials = binomials;
+    const int total = (int)(allele_count1 + allele_count2);
+    for (int n = 1; n <= total; ++n) {
+        row.n = n;
+        row.n1_first = std::max(1, n - (int)allele_count2);
+        row.n1_last = std::min((int)allele_count1, n - 1);
+        row.lanes = n + 1;
+        row.out = merged + merge_row_index(n);
+        for (int first = 0; first < row.lanes; first += (GROUPS_MAX * W)) {
+            row.first = first;
+            MergeRowDispatch<W, GROUPS_MAX, GROUPS_MAX>::run(
+                    std::min(GROUPS_MAX, (row.lanes - first + W - 1) / W),
+                    row);
+        }
+    }
+}
+
+void merge_convolve_generic(
+        const double * const f1, const unsigned int allele_count1,
+        const double * const f2, const unsigned int allele_count2,
+        const double * const binomials, double * const merged) {
+    merge_convolve_vector<2, 12>(f1, allele_count1, f2, allele_count2, binomials, merged);
+}
+
+#if defined(ECOEVOLITY_KERNEL_X86_DISPATCH)
+__attribute__((target("avx2")))
+void merge_convolve_avx2(
+        const double * const f1, const unsigned int allele_count1,
+        const double * const f2, const unsigned int allele_count2,
+        const double * const binomials, double * const merged) {
+    merge_convolve_vector<4, 12>(f1, allele_count1, f2, allele_count2, binomials, merged);
+}
+
+__attribute__((target("avx512f")))
+void merge_convolve_avx512(
+        const double * const f1, const unsigned int allele_count1,
+        const double * const f2, const unsigned int allele_count2,
+        const double * const binomials, double * const merged) {
+    merge_convolve_vector<8, 6>(f1, allele_count1, f2, allele_count2, binomials, merged);
+}
+#endif
+
+#if defined(__GNUC__) && ! defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+#endif // ECOEVOLITY_KERNEL_VECTORS
+
+// The vector kernel of a kernel, or null for the scalar path
+MergeConvolveFunction merge_convolve_function(const kernel_dispatch::KernelKind kind) {
+    switch (kind) {
+#if defined(ECOEVOLITY_KERNEL_VECTORS)
+        case kernel_dispatch::KernelKind::generic:
+            return merge_convolve_generic;
+#endif
+#if defined(ECOEVOLITY_KERNEL_X86_DISPATCH)
+        case kernel_dispatch::KernelKind::avx2:
+            return merge_convolve_avx2;
+        case kernel_dispatch::KernelKind::avx512:
+            return merge_convolve_avx512;
+#endif
+        default:
+            return nullptr;
+    }
+}
+
+} // namespace
+
 void merge_top_of_branch_partials(
         const unsigned int allele_count_child1,
         const unsigned int allele_count_child2,
         std::vector<double> & top_partials_child1,
         std::vector<double> & top_partials_child2,
         unsigned int & merged_allele_count,
-        std::vector<double> & merged_pattern_probs) {
-    for (unsigned int n = 1; n <= allele_count_child1; ++n) {
-        double b_nr = 1.0;
-        for (unsigned int r = 0; r <= n; ++r) {
-            top_partials_child1.at(((n*(n+1))/2)-1+r) *= b_nr;
-            b_nr *= ((double)n - r)/(r+1);
-        }
+        std::vector<double> & merged_pattern_probs,
+        const kernel_dispatch::Kernel & kernel) {
+    // Entries (n, r) of a partials vector are at n(n+1)/2-1+r for
+    // 1 <= n <= allele count, 0 <= r <= n
+    const std::size_t size1 = (((std::size_t)allele_count_child1 + 1) * ((std::size_t)allele_count_child1 + 2)) / 2 - 1;
+    const std::size_t size2 = (((std::size_t)allele_count_child2 + 1) * ((std::size_t)allele_count_child2 + 2)) / 2 - 1;
+    if ((top_partials_child1.size() < size1) || (top_partials_child2.size() < size2)) {
+        std::ostringstream message;
+        message << "merge_top_of_branch_partials(): partials of "
+                << top_partials_child1.size() << " and "
+                << top_partials_child2.size() << " values are too short for "
+                << allele_count_child1 << " and " << allele_count_child2
+                << " alleles";
+        throw EcoevolityError(message.str());
     }
+    double * const f1 = top_partials_child1.data();
+    double * const f2 = top_partials_child2.data();
+    const unsigned int allele_count = allele_count_child1 + allele_count_child2;
+    const std::size_t merged_size = ((((std::size_t)allele_count + 1) * ((std::size_t)allele_count + 2)) / 2) - 1;
 
-    for (unsigned int n = 1; n <= allele_count_child2; ++n) {
-        double b_nr = 1.0;
-        for (unsigned int r = 0; r <= n; ++r) {
-            top_partials_child2.at(((n*(n+1))/2)-1+r) *= b_nr;
-            b_nr *= ((double)n - r)/(r+1);
-        }
-    }
-
-    unsigned int allele_count = allele_count_child1 + allele_count_child2;
-    merged_pattern_probs.assign(
-            ((((allele_count + 1) * (allele_count + 2))/2) - 1),
-            0);
-    for (unsigned int n1 = 1; n1 <= allele_count_child1; ++n1) {
-        for (unsigned int r1 = 0; r1 <= n1; ++r1) {
-            double f11 = top_partials_child1.at(n1*(n1+1)/2-1+r1);
-            for (unsigned int n2 = 1; n2 <= allele_count_child2; ++n2) {
-                for (unsigned int r2 = 0; r2 <= n2; ++r2) {
-                    merged_pattern_probs.at((n1+n2)*(n1+n2+1)/2-1+(r1+r2)) += f11 * top_partials_child2.at(n2*(n2+1)/2-1+r2);
-                }
+    if (allele_count > merge_table_max_allele_count) {
+        // Beyond the binomial table: the binomials are recomputed row by row
+        for (unsigned int n = 1; n <= allele_count_child1; ++n) {
+            double * const row = f1 + merge_row_index(n);
+            double b_nr = 1.0;
+            for (unsigned int r = 0; r <= n; ++r) {
+                row[r] *= b_nr;
+                b_nr *= ((double)n - r)/(r+1);
             }
         }
+        for (unsigned int n = 1; n <= allele_count_child2; ++n) {
+            double * const row = f2 + merge_row_index(n);
+            double b_nr = 1.0;
+            for (unsigned int r = 0; r <= n; ++r) {
+                row[r] *= b_nr;
+                b_nr *= ((double)n - r)/(r+1);
+            }
+        }
+        merged_pattern_probs.assign(merged_size, 0);
+        double * const merged = merged_pattern_probs.data();
+        merge_convolve_scalar(f1, allele_count_child1, f2, allele_count_child2, merged);
+        for (unsigned int n = 1; n <= allele_count; ++n) {
+            double * const row = merged + merge_row_index(n);
+            double b_nr = 1.0;
+            for (unsigned int r = 0; r <= n; ++r) {
+                double f_nr = row[r];
+                f_nr /= b_nr;
+                // TODO: better way to fix this?
+                f_nr = std::max(f_nr, 0.0);
+                row[r] = f_nr;
+                b_nr *= ((double)n - r)/(r+1);
+            }
+        }
+        merged_allele_count = allele_count;
+        return;
     }
 
-    for (unsigned int n = 1; n <= allele_count; ++n) {
-        double b_nr = 1.0;
-        for (unsigned int r = 0; r <= n; ++r) {
-            double f_nr = merged_pattern_probs.at(n*(n+1)/2-1+r);
-            f_nr /= b_nr;
+    const double * const binomials = merge_binomials();
+    {
+        double * const ECOEVOLITY_RESTRICT scaled1 = f1;
+        double * const ECOEVOLITY_RESTRICT scaled2 = f2;
+        const double * const ECOEVOLITY_RESTRICT b = binomials;
+        for (std::size_t i = 0; i < size1; ++i) {
+            scaled1[i] *= b[i];
+        }
+        for (std::size_t i = 0; i < size2; ++i) {
+            scaled2[i] *= b[i];
+        }
+    }
+
+    MergeConvolveFunction convolve = merge_convolve_function(kernel.kind());
+    // The vector kernels add zero for every lane without a term, which only
+    // leaves the sums alone while the partials are finite
+    if ((convolve != nullptr) &&
+            (! (merge_all_finite(f1, size1) && merge_all_finite(f2, size2)))) {
+        convolve = nullptr;
+    }
+    if (convolve != nullptr) {
+        merged_pattern_probs.resize(merged_size);
+        convolve(f1, allele_count_child1, f2, allele_count_child2, binomials,
+                merged_pattern_probs.data());
+    }
+    else {
+        merged_pattern_probs.assign(merged_size, 0);
+        double * const merged = merged_pattern_probs.data();
+        merge_convolve_scalar(f1, allele_count_child1, f2, allele_count_child2, merged);
+        for (std::size_t i = 0; i < merged_size; ++i) {
+            double f_nr = merged[i];
+            f_nr /= binomials[i];
             // TODO: better way to fix this?
             f_nr = std::max(f_nr, 0.0);
-            merged_pattern_probs.at(n*(n+1)/2-1+r) = f_nr;
-            b_nr *= ((double)n - r)/(r+1);
-
+            merged[i] = f_nr;
         }
     }
     merged_allele_count = allele_count;
