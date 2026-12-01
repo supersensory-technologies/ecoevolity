@@ -17,7 +17,11 @@
  * with Ecoevolity.  If not, see <http://www.gnu.org/licenses/>.
 ******************************************************************************/
 
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
 
 #include "likelihood.hpp"
@@ -695,6 +699,191 @@ double get_log_likelihood_for_pattern_range(
 
 namespace {
 
+// The ledger's state lives in function-local statics so that caches made
+// during static initialisation find it ready.
+std::atomic<std::size_t>& ledger_total_budget() {
+    static std::atomic<std::size_t> total(LIKELIHOOD_CACHE_BUDGET_BYTES);
+    return total;
+}
+
+std::atomic<std::size_t>& ledger_bytes_held() {
+    static std::atomic<std::size_t> held(0);
+    return held;
+}
+
+std::atomic<unsigned int>& ledger_number_of_caches() {
+    static std::atomic<unsigned int> caches(0);
+    return caches;
+}
+
+} // namespace
+
+std::size_t BranchCacheLedger::get_total_budget() {
+    return ledger_total_budget().load();
+}
+
+void BranchCacheLedger::set_total_budget(std::size_t bytes) {
+    ledger_total_budget().store(bytes);
+}
+
+std::size_t BranchCacheLedger::get_bytes_held() {
+    return ledger_bytes_held().load();
+}
+
+unsigned int BranchCacheLedger::get_number_of_caches() {
+    return ledger_number_of_caches().load();
+}
+
+std::size_t BranchCacheLedger::get_share() {
+    return get_total_budget() / std::max(1u, get_number_of_caches());
+}
+
+bool BranchCacheLedger::try_reserve(std::size_t bytes) {
+    std::atomic<std::size_t>& held = ledger_bytes_held();
+    std::size_t current = held.load();
+    for (;;) {
+        if (bytes > get_total_budget() || current > get_total_budget() - bytes) {
+            return false;
+        }
+        if (held.compare_exchange_weak(current, current + bytes)) {
+            return true;
+        }
+    }
+}
+
+void BranchCacheLedger::release(std::size_t bytes) {
+    ledger_bytes_held().fetch_sub(bytes);
+}
+
+void BranchCacheLedger::add_cache() {
+    ledger_number_of_caches().fetch_add(1);
+}
+
+void BranchCacheLedger::remove_cache() {
+    ledger_number_of_caches().fetch_sub(1);
+}
+
+void BranchPartialsCache::begin(
+        const std::vector<uint64_t>& shared_key,
+        const std::vector< std::vector<unsigned int> >& red_allele_count_matrix,
+        const std::vector< std::vector<unsigned int> >& allele_count_matrix,
+        unsigned int start_index,
+        unsigned int stop_index,
+        std::size_t budget_bytes) {
+    const unsigned int number_of_patterns = stop_index - start_index;
+    bool same = (shared_key == this->shared_key_) &&
+            (this->allele_counts_.size() == number_of_patterns);
+    for (unsigned int i = 0; same && (i < number_of_patterns); ++i) {
+        same = (red_allele_count_matrix.at(start_index + i) == this->red_allele_counts_.at(i)) &&
+               (allele_count_matrix.at(start_index + i) == this->allele_counts_.at(i));
+    }
+    if (! same) {
+        this->clear();
+        this->shared_key_ = shared_key;
+        this->red_allele_counts_.assign(
+                red_allele_count_matrix.begin() + start_index,
+                red_allele_count_matrix.begin() + stop_index);
+        this->allele_counts_.assign(
+                allele_count_matrix.begin() + start_index,
+                allele_count_matrix.begin() + stop_index);
+    }
+    this->budget_bytes_ = budget_bytes;
+    while (this->bytes_ > this->budget_bytes_) {
+        this->evict_least_recently_used();
+    }
+}
+
+std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> > BranchPartialsCache::find(
+        const std::vector<uint64_t>& key) {
+    std::map<std::vector<uint64_t>, Entry>::iterator it = this->entries_.find(key);
+    if (it == this->entries_.end()) {
+        return std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> >();
+    }
+    this->recency_.splice(this->recency_.begin(), this->recency_, it->second.recency);
+    return it->second.top_partials;
+}
+
+namespace {
+
+// Approximate heap bytes of one allocation: rounded to 16 with a 16-byte
+// header, which is close for both the macOS and glibc allocators.
+std::size_t allocation_bytes(std::size_t requested) {
+    if (requested == 0) {
+        return 0;
+    }
+    return (((requested + 15) / 16) * 16) + 16;
+}
+
+std::size_t matrix_heap_bytes(const BiallelicPatternProbabilityMatrix& m) {
+    return allocation_bytes(m.get_pattern_prob_matrix().capacity() * sizeof(double));
+}
+
+} // namespace
+
+void BranchPartialsCache::insert(
+        const std::vector<uint64_t>& key,
+        const std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> >& top_partials) {
+    // What the entry holds on the heap: its map node with the key and the
+    // shared vector of matrices with their values, so the budget bounds
+    // memory rather than values alone.
+    std::size_t bytes = allocation_bytes(sizeof(Entry) + sizeof(key) + 64) +
+            allocation_bytes(key.capacity() * sizeof(uint64_t)) +
+            allocation_bytes(64) +
+            allocation_bytes(top_partials->capacity() * sizeof(BiallelicPatternProbabilityMatrix));
+    for (const BiallelicPatternProbabilityMatrix & m : *top_partials) {
+        bytes += matrix_heap_bytes(m);
+    }
+    if (bytes > this->budget_bytes_) {
+        return;
+    }
+    std::map<std::vector<uint64_t>, Entry>::iterator existing = this->entries_.find(key);
+    if (existing != this->entries_.end()) {
+        this->bytes_ -= existing->second.bytes;
+        BranchCacheLedger::release(existing->second.bytes);
+        this->recency_.erase(existing->second.recency);
+        this->entries_.erase(existing);
+    }
+    while (this->bytes_ + bytes > this->budget_bytes_) {
+        this->evict_least_recently_used();
+    }
+    // Within this cache's limit, but the caches together must stay within
+    // the process-wide total: give up the oldest entries, and the new one
+    // if that is not enough.
+    while (! BranchCacheLedger::try_reserve(bytes)) {
+        if (this->entries_.empty()) {
+            return;
+        }
+        this->evict_least_recently_used();
+    }
+    Entry & entry = this->entries_[key];
+    entry.top_partials = top_partials;
+    entry.bytes = bytes;
+    this->recency_.push_front(&this->entries_.find(key)->first);
+    entry.recency = this->recency_.begin();
+    this->bytes_ += bytes;
+}
+
+void BranchPartialsCache::evict_least_recently_used() {
+    ECOEVOLITY_ASSERT(! this->recency_.empty());
+    std::map<std::vector<uint64_t>, Entry>::iterator it = this->entries_.find(*this->recency_.back());
+    this->bytes_ -= it->second.bytes;
+    BranchCacheLedger::release(it->second.bytes);
+    this->recency_.pop_back();
+    this->entries_.erase(it);
+}
+
+void BranchPartialsCache::clear() {
+    this->entries_.clear();
+    this->recency_.clear();
+    BranchCacheLedger::release(this->bytes_);
+    this->bytes_ = 0;
+    this->shared_key_.clear();
+    this->red_allele_counts_.clear();
+    this->allele_counts_.clear();
+}
+
+namespace {
+
 struct PostOrderNode {
     PopulationNode * node;
     std::vector<unsigned int> children;  // positions in the post-order list
@@ -712,6 +901,12 @@ unsigned int add_post_order(
     return nodes.size() - 1;
 }
 
+void append_bits(std::vector<uint64_t>& key, const double x) {
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    key.push_back(bits);
+}
+
 double get_log_likelihood_for_pattern_range_by_node_unguarded(
         PopulationNode& root,
         const std::vector< std::vector<unsigned int> >& red_allele_count_matrix,
@@ -724,7 +919,9 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
         const double mutation_rate,
         const double ploidy,
         const bool markers_are_dominant,
-        const std::size_t tile_budget_bytes
+        const std::size_t tile_budget_bytes,
+        BranchPartialsCache * cache,
+        const std::size_t cache_budget_bytes
         ) {
     if (stop_index <= start_index) {
         return 0.0;
@@ -752,11 +949,50 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
     const std::size_t tile_patterns = std::max((std::size_t)1, tile_bytes / (max_entries * sizeof(double)));
     const unsigned int tile_size = (unsigned int)std::min(tile_patterns, (std::size_t)(stop_index - start_index));
 
+    // With a cache, each branch's key: the subtree below the top of the
+    // branch (child order, leaves, and every population size and branch
+    // length in it) bit for bit; the shared parameters and data are the
+    // cache's shared key.
+    std::vector< std::vector<uint64_t> > node_keys;
+    if (cache) {
+        std::vector<uint64_t> shared_key;
+        append_bits(shared_key, u);
+        append_bits(shared_key, v);
+        append_bits(shared_key, mutation_rate);
+        append_bits(shared_key, ploidy);
+        shared_key.push_back(markers_are_dominant ? 1 : 0);
+        cache->begin(shared_key, red_allele_count_matrix, allele_count_matrix,
+                start_index, stop_index, cache_budget_bytes);
+        node_keys.resize(nodes.size());
+        for (unsigned int position = 0; position < nodes.size(); ++position) {
+            const PopulationNode& node = *nodes.at(position).node;
+            std::vector<uint64_t>& key = node_keys.at(position);
+            if (node.is_leaf()) {
+                key.push_back(1);
+                key.push_back((uint64_t)(int64_t)node.get_index());
+            }
+            else {
+                key.push_back(2);
+                key.push_back(nodes.at(position).children.size());
+                for (unsigned int child : nodes.at(position).children) {
+                    key.push_back(node_keys.at(child).size());
+                    key.insert(key.end(), node_keys.at(child).begin(), node_keys.at(child).end());
+                }
+            }
+            if (position != root_position) {
+                append_bits(key, node.get_population_size());
+                append_bits(key, node.get_length());
+            }
+        }
+    }
+
     // Top partials of each node for every pattern of a tile, kept until its
-    // parent has merged them, and the root's bottom partials for the tile.
-    std::vector< std::vector<BiallelicPatternProbabilityMatrix> > top_partials(nodes.size());
+    // parent has merged them (and by the cache), and the root's bottom
+    // partials for the tile.
+    std::vector< std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> > > top_partials(nodes.size());
     std::vector<BiallelicPatternProbabilityMatrix> root_bottom_partials;
     std::vector<const BiallelicPatternProbabilityMatrix *> child_top_partials;
+    std::vector<uint64_t> cache_key;
     double log_likelihood = 0.0;
     RootConditionals root_conditionals(
             root.get_population_size(),
@@ -772,45 +1008,59 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
             PopulationNode& node = *nodes.at(position).node;
             const std::vector<unsigned int>& children = nodes.at(position).children;
             const bool is_root = (position == root_position);
-            std::vector<BiallelicPatternProbabilityMatrix> node_bottom_partials(number_of_patterns);
-            for (unsigned int p = 0; p < number_of_patterns; ++p) {
-                const unsigned int pattern_idx = tile_start + p;
-                if (node.is_leaf()) {
-                    node_bottom_partials.at(p).copy(get_leaf_partials(
-                            red_allele_count_matrix.at(pattern_idx).at(node.get_index()),
-                            allele_count_matrix.at(pattern_idx).at(node.get_index()),
-                            markers_are_dominant));
+            std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> > node_top_partials;
+            if (cache && (! is_root)) {
+                cache_key = node_keys.at(position);
+                cache_key.push_back(tile_start);
+                cache_key.push_back(tile_start + number_of_patterns);
+                node_top_partials = cache->find(cache_key);
+            }
+            if (! node_top_partials) {
+                std::vector<BiallelicPatternProbabilityMatrix> node_bottom_partials(number_of_patterns);
+                for (unsigned int p = 0; p < number_of_patterns; ++p) {
+                    const unsigned int pattern_idx = tile_start + p;
+                    if (node.is_leaf()) {
+                        node_bottom_partials.at(p).copy(get_leaf_partials(
+                                red_allele_count_matrix.at(pattern_idx).at(node.get_index()),
+                                allele_count_matrix.at(pattern_idx).at(node.get_index()),
+                                markers_are_dominant));
+                    }
+                    else {
+                        child_top_partials.clear();
+                        for (unsigned int child : children) {
+                            child_top_partials.push_back(&top_partials.at(child)->at(p));
+                        }
+                        node_bottom_partials.at(p).copy(merge_child_partials(child_top_partials));
+                    }
+                }
+                if (is_root) {
+                    root_bottom_partials.swap(node_bottom_partials);
                 }
                 else {
-                    child_top_partials.clear();
-                    for (unsigned int child : children) {
-                        child_top_partials.push_back(&top_partials.at(child).at(p));
+                    std::shared_ptr<std::vector<BiallelicPatternProbabilityMatrix> > computed =
+                            std::make_shared<std::vector<BiallelicPatternProbabilityMatrix> >();
+                    computed->reserve(number_of_patterns);
+                    for (unsigned int p = 0; p < number_of_patterns; ++p) {
+                        computed->push_back(get_top_of_branch_partials(
+                                node_bottom_partials.at(p),
+                                node.get_population_size(),
+                                node.get_length(),
+                                u,
+                                v,
+                                mutation_rate,
+                                ploidy,
+                                node.get_solve_cache()));
                     }
-                    node_bottom_partials.at(p).copy(merge_child_partials(child_top_partials));
+                    if (cache) {
+                        cache->insert(cache_key, computed);
+                    }
+                    node_top_partials = computed;
                 }
-            }
-            if (is_root) {
-                root_bottom_partials.swap(node_bottom_partials);
-            }
-            else {
-                std::vector<BiallelicPatternProbabilityMatrix> node_top_partials;
-                node_top_partials.reserve(number_of_patterns);
-                for (unsigned int p = 0; p < number_of_patterns; ++p) {
-                    node_top_partials.push_back(get_top_of_branch_partials(
-                            node_bottom_partials.at(p),
-                            node.get_population_size(),
-                            node.get_length(),
-                            u,
-                            v,
-                            mutation_rate,
-                            ploidy,
-                            node.get_solve_cache()));
-                }
-                top_partials.at(position).swap(node_top_partials);
             }
             for (unsigned int child : children) {
-                std::vector<BiallelicPatternProbabilityMatrix>().swap(top_partials.at(child));
+                top_partials.at(child).reset();
             }
+            top_partials.at(position) = node_top_partials;
         }
 
         // The root's conditionals do not depend on the pattern: one table at
@@ -853,7 +1103,9 @@ double get_log_likelihood_for_pattern_range_by_node(
         const double mutation_rate,
         const double ploidy,
         const bool markers_are_dominant,
-        const std::size_t tile_budget_bytes
+        const std::size_t tile_budget_bytes,
+        BranchPartialsCache * cache,
+        const std::size_t cache_budget_bytes
         ) {
     ECOEVOLITY_ASSERT((red_allele_count_matrix.size() == allele_count_matrix.size()) &&
                       (red_allele_count_matrix.size() == pattern_weights.size()));
@@ -870,7 +1122,9 @@ double get_log_likelihood_for_pattern_range_by_node(
                 mutation_rate,
                 ploidy,
                 markers_are_dominant,
-                tile_budget_bytes);
+                tile_budget_bytes,
+                cache,
+                cache_budget_bytes);
     }
     catch (EcoevolityError &) {
         // A failed solve: the pattern-by-pattern computation may have
@@ -906,7 +1160,8 @@ double get_log_likelihood(
         const bool state_frequencies_are_constrained,
         const bool constant_sites_removed,
         double& constant_log_likelihood_correction,
-        unsigned int nthreads
+        unsigned int nthreads,
+        std::vector<BranchPartialsCache> * caches
         ) {
 #ifdef BUILD_WITH_THREADS
     if (nthreads < 2) {
@@ -924,6 +1179,11 @@ double get_log_likelihood(
                     state_frequencies_are_constrained,
                     constant_log_likelihood_correction);
         }
+        if (caches && (caches->size() != 1)) {
+            caches->resize(1);
+        }
+        // Every cache in the process gets an even share of one budget
+        const std::size_t cache_budget_bytes = BranchCacheLedger::get_share();
         return get_log_likelihood_for_pattern_range_by_node(
                 root,
                 red_allele_count_matrix,
@@ -935,7 +1195,10 @@ double get_log_likelihood(
                 v,
                 mutation_rate,
                 ploidy,
-                markers_are_dominant);
+                markers_are_dominant,
+                LIKELIHOOD_TILE_BUDGET_BYTES,
+                caches ? &caches->at(0) : nullptr,
+                cache_budget_bytes);
 #ifdef BUILD_WITH_THREADS
     }
     double log_likelihood = 0.0;
@@ -945,6 +1208,12 @@ double get_log_likelihood(
     }
     const unsigned int batch_size = npatterns / nthreads;
     unsigned int start_idx = 0;
+    // One cache per worker, sized before any worker starts (resizing
+    // would move caches a running worker uses).
+    if (caches && (caches->size() != nthreads)) {
+        caches->resize(nthreads);
+    }
+    const std::size_t cache_budget_bytes = BranchCacheLedger::get_share();
     // Clones are declared first so they outlive the futures: if anything
     // below throws, the futures' destructors wait for the workers before
     // the clones they use are freed.
@@ -968,7 +1237,9 @@ double get_log_likelihood(
                 mutation_rate,
                 ploidy,
                 markers_are_dominant,
-                LIKELIHOOD_TILE_BUDGET_BYTES
+                LIKELIHOOD_TILE_BUDGET_BYTES,
+                caches ? &caches->at(i) : nullptr,
+                cache_budget_bytes
                 );
         start_idx += batch_size;
     }
@@ -999,7 +1270,9 @@ double get_log_likelihood(
             mutation_rate,
             ploidy,
             markers_are_dominant,
-            LIKELIHOOD_TILE_BUDGET_BYTES);
+            LIKELIHOOD_TILE_BUDGET_BYTES,
+            caches ? &caches->at(nthreads - 1) : nullptr,
+            cache_budget_bytes);
 
     // Join the launched threads
     for (auto &t : threads) {

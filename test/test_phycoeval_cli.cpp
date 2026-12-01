@@ -1,5 +1,10 @@
 #include "catch.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
 #include "ecoevolity/phycoeval.hpp"
 #include "ecoevolity/rng.hpp"
 #include "ecoevolity/path.hpp"
@@ -290,5 +295,118 @@ TEST_CASE("Testing phycoeval cli with Cytrodactylus RAD data",
         REQUIRE(l_freq_summary.sample_size() == nsamples);
 
         delete[] cfg_path;
+    }
+}
+
+
+TEST_CASE("Testing phycoeval logs do not depend on the budget of the branch cache",
+        "[phycoeval]") {
+
+    SECTION("Testing budgets of none, 1 MiB and the default give the same state, tree and operator logs") {
+        RandomNumberGenerator rng = RandomNumberGenerator(839798);
+        const std::string tag = rng.random_string(10);
+        const std::string cfg_path = "data/tmp-config-" + tag + "-cache.yml";
+        const std::string base = "data/tmp-config-" + tag + "-cache";
+        {
+            std::ofstream os;
+            os.open(cfg_path);
+            os << "data:\n";
+            os << "    ploidy: 2\n";
+            os << "    constant_sites_removed: false\n";
+            os << "    yaml_allele_counts:\n";
+            os << "        path: species-6-genomes-2-chars-300-simulated.yml\n";
+            os << "tree_model:\n";
+            os << "    tree_space: generalized\n";
+            os << "    starting_tree: random\n";
+            os << "    tree_prior:\n";
+            os << "        uniform_root_and_betas:\n";
+            os << "            parameters:\n";
+            os << "                root_height:\n";
+            os << "                    estimate: true\n";
+            os << "                    prior:\n";
+            os << "                        gamma_distribution:\n";
+            os << "                            shape: 10.0\n";
+            os << "                            mean: 0.05\n";
+            os << "                alpha_of_node_height_beta_prior:\n";
+            os << "                    value: 1.0\n";
+            os << "                    estimate: true\n";
+            os << "                    prior:\n";
+            os << "                        exponential_distribution:\n";
+            os << "                            mean: 1.0\n";
+            os << "branch_parameters:\n";
+            os << "    population_size:\n";
+            os << "        equal_population_sizes: false\n";
+            os << "        value: 0.004\n";
+            os << "        estimate: true\n";
+            os << "        prior:\n";
+            os << "            gamma_distribution:\n";
+            os << "                shape: 20.0\n";
+            os << "                mean: 0.004\n";
+            os << "mutation_parameters:\n";
+            os << "    freq_1:\n";
+            os << "        value: 0.5\n";
+            os << "        estimate: true\n";
+            os << "        prior:\n";
+            os << "            beta_distribution:\n";
+            os << "                alpha: 2.0\n";
+            os << "                beta: 2.0\n";
+            os << "    mutation_rate:\n";
+            os << "        value: 1.0\n";
+            os << "        estimate: false\n";
+            os << "mcmc_settings:\n";
+            os << "    chain_length: 150\n";
+            os << "    sample_frequency: 10\n";
+            os.close();
+        }
+        const std::string suffixes[] = {"-state-run-1.log", "-trees-run-1.nex", "-operator-run-1.log"};
+        auto slurp = [](const std::string & path) {
+            std::ifstream in(path.c_str(), std::ios::in | std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            return ss.str();
+        };
+
+        const std::size_t saved_budget = BranchCacheLedger::get_total_budget();
+        std::vector< std::vector<std::string> > logs;
+        // The default budget, none, and a tiny one
+        const std::size_t budgets[] = {LIKELIHOOD_CACHE_BUDGET_BYTES, 0, std::size_t(1) << 20};
+        for (const std::size_t budget : budgets) {
+            for (unsigned int nthreads : {1, 3}) {
+                for (const std::string & suffix : suffixes) {
+                    std::remove((base + suffix).c_str());
+                }
+                BranchCacheLedger::set_total_budget(budget);
+                std::vector<std::string> storage = {"phycoeval", "--seed", "4242",
+                        "--nthreads", std::to_string(nthreads), cfg_path};
+                std::vector<char *> argv;
+                for (std::string & argument : storage) {
+                    argv.push_back(&argument[0]);
+                }
+                argv.push_back(NULL);
+                REQUIRE(phycoeval_main<BasePopulationTree>(
+                        static_cast<int>(storage.size()), &argv[0]) == 0);
+                std::vector<std::string> run;
+                for (const std::string & suffix : suffixes) {
+                    run.push_back(slurp(base + suffix));
+                    REQUIRE(! run.back().empty());
+                }
+                logs.push_back(run);
+            }
+        }
+        // Order of runs: (default, 0, 1 MiB) x (1 thread, 3 threads); only
+        // runs with the same number of threads are bit-comparable
+        for (std::size_t i = 0; i < 2; ++i) {
+            for (std::size_t other = i + 2; other < logs.size(); other += 2) {
+                for (std::size_t k = 0; k < 3; ++k) {
+                    REQUIRE(logs.at(other).at(k) == logs.at(i).at(k));
+                }
+            }
+        }
+
+        BranchCacheLedger::set_total_budget(saved_budget);
+        for (const std::string & suffix : suffixes) {
+            std::remove((base + suffix).c_str());
+        }
+        std::remove(cfg_path.c_str());
     }
 }

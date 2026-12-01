@@ -83,6 +83,89 @@ TEST_CASE("Testing the likelihood node by node matches pattern by pattern",
     }
 }
 
+TEST_CASE("Testing the likelihood with cached branch partials matches without",
+        "[likelihood]") {
+
+    SECTION("Testing reuse through branch, size, order, topology, rate and data changes") {
+        const std::vector< std::vector<unsigned int> > allele_counts = {
+            {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2};
+        // One tile, three patterns per tile; a roomy cache, one small
+        // enough to evict within a calculation, and one too small for any
+        // entry
+        const std::size_t tile_budgets[] = {LIKELIHOOD_TILE_BUDGET_BYTES, 3 * 66 * sizeof(double)};
+        const std::size_t cache_budgets[] = {LIKELIHOOD_CACHE_BUDGET_BYTES, 4096, 1};
+
+        for (std::size_t tile_budget : tile_budgets) {
+            for (std::size_t cache_budget : cache_budgets) {
+                std::vector< std::vector<unsigned int> > red_allele_counts = {
+                    {1, 0, 2, 1}, {0, 2, 1, 0}, {3, 0, 0, 0}, {0, 0, 2, 0}, {0, 1, 0, 1}, {2, 2, 0, 0}};
+                std::shared_ptr<PopulationNode> root = build_tree();
+                std::shared_ptr<PopulationNode> a = root->get_child(0);
+                std::shared_ptr<PopulationNode> leaf2 = root->get_child(1);
+                BranchPartialsCache cache;
+                double u = 1.0;
+                double v = 1.0;
+
+                // Each step changes the tree, then the cached result must
+                // match the uncached pattern-by-pattern result on the same
+                // tree.
+                for (unsigned int step = 0; step < 10; ++step) {
+                    if (step == 2) {
+                        leaf2->set_population_size(0.0045);
+                    }
+                    else if (step == 3) {
+                        a->set_height(0.12);
+                    }
+                    else if (step == 4) {
+                        // child order: (a, leaf 2, u) -> (leaf 2, u, a)
+                        root->remove_child(a);
+                        root->add_child(a);
+                    }
+                    else if (step == 5) {
+                        // topology: leaf 2 moves under a
+                        root->remove_child(leaf2);
+                        a->add_child(leaf2);
+                        root->resize_all();
+                    }
+                    else if (step == 6) {
+                        // and back
+                        a->remove_child(leaf2);
+                        root->add_child(leaf2);
+                        root->resize_all();
+                    }
+                    else if (step == 7) {
+                        u = 0.8;
+                        v = 1.4;
+                    }
+                    else if (step == 8) {
+                        // data edited in place, same rows and sizes (as
+                        // folding a pattern does)
+                        red_allele_counts.at(0) = {2, 2, 2, 0};
+                    }
+                    const double expected = get_log_likelihood_for_pattern_range(
+                            *root, red_allele_counts, allele_counts, weights,
+                            0, 6, u, v, 1.0, 2.0, false);
+
+                    const double got = get_log_likelihood_for_pattern_range_by_node(
+                            *root, red_allele_counts, allele_counts, weights,
+                            0, 6, u, v, 1.0, 2.0, false,
+                            tile_budget, &cache, cache_budget);
+
+                    REQUIRE(same_bits(got, expected));
+                    REQUIRE(cache.get_bytes() <= cache_budget);
+                    if (cache_budget == 1) {
+                        REQUIRE(cache.get_number_of_entries() == 0);
+                    }
+                    else {
+                        REQUIRE(cache.get_number_of_entries() > 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("Testing the node-by-node likelihood stops at a zero likelihood and falls back after a failed solve",
         "[likelihood]") {
 
@@ -103,16 +186,19 @@ TEST_CASE("Testing the node-by-node likelihood stops at a zero likelihood and fa
             for (std::size_t tile_budget : tile_budgets) {
                 std::shared_ptr<PopulationNode> by_pattern = build_tree();
                 std::shared_ptr<PopulationNode> by_node = build_tree();
+                BranchPartialsCache cache;
                 const double expected = get_log_likelihood_for_pattern_range(
                         *by_pattern, red_allele_counts, allele_counts, weights,
                         0, allele_counts.size(), 1.0, 0.0, 1.0, 2.0, false);
                 REQUIRE(expected == minus_infinity);
-                const double got = get_log_likelihood_for_pattern_range_by_node(
-                        *by_node, red_allele_counts, allele_counts, weights,
-                        0, allele_counts.size(), 1.0, 0.0, 1.0, 2.0, false,
-                        tile_budget);
-                INFO("zero at " << zero_at << ", tile budget " << tile_budget);
-                REQUIRE(got == minus_infinity);
+                for (BranchPartialsCache * c : {(BranchPartialsCache *)nullptr, &cache}) {
+                    const double got = get_log_likelihood_for_pattern_range_by_node(
+                            *by_node, red_allele_counts, allele_counts, weights,
+                            0, allele_counts.size(), 1.0, 0.0, 1.0, 2.0, false,
+                            tile_budget, c);
+                    INFO("zero at " << zero_at << ", tile budget " << tile_budget);
+                    REQUIRE(got == minus_infinity);
+                }
             }
         }
 
@@ -155,19 +241,22 @@ TEST_CASE("Testing the node-by-node likelihood stops at a zero likelihood and fa
                 1, 2, u, v, mutation_rate, 2.0, false), EcoevolityError);
 
         for (std::size_t tile_budget : tile_budgets) {
-            std::shared_ptr<PopulationNode> by_node = build_tree();
-            by_node->set_population_size(root_size);
-            INFO("tile budget " << tile_budget);
-            // Both patterns: the fallback finds the zero first
-            REQUIRE(get_log_likelihood_for_pattern_range_by_node(
-                    *by_node, red_allele_counts, allele_counts, weights,
-                    0, 2, u, v, mutation_rate, 2.0, false,
-                    tile_budget) == minus_infinity);
-            // The failing pattern alone: the fallback fails too
-            REQUIRE_THROWS_AS(get_log_likelihood_for_pattern_range_by_node(
-                    *by_node, red_allele_counts, allele_counts, weights,
-                    1, 2, u, v, mutation_rate, 2.0, false,
-                    tile_budget), EcoevolityError);
+            for (unsigned int with_cache = 0; with_cache < 2; ++with_cache) {
+                std::shared_ptr<PopulationNode> by_node = build_tree();
+                by_node->set_population_size(root_size);
+                BranchPartialsCache cache;
+                INFO("tile budget " << tile_budget << ", cache " << with_cache);
+                // Both patterns: the fallback finds the zero first
+                REQUIRE(get_log_likelihood_for_pattern_range_by_node(
+                        *by_node, red_allele_counts, allele_counts, weights,
+                        0, 2, u, v, mutation_rate, 2.0, false,
+                        tile_budget, with_cache ? &cache : nullptr) == minus_infinity);
+                // The failing pattern alone: the fallback fails too
+                REQUIRE_THROWS_AS(get_log_likelihood_for_pattern_range_by_node(
+                        *by_node, red_allele_counts, allele_counts, weights,
+                        1, 2, u, v, mutation_rate, 2.0, false,
+                        tile_budget, with_cache ? &cache : nullptr), EcoevolityError);
+            }
         }
     }
 }
@@ -531,10 +620,10 @@ double reference_threaded_log_likelihood(
 
 } // namespace
 
-TEST_CASE("Testing the threaded likelihood matches the reference",
+TEST_CASE("Testing the threaded likelihood with kept caches matches the reference",
         "[likelihood]") {
 
-    SECTION("Testing tree, rate, data and thread count changes") {
+    SECTION("Testing caches kept through tree, rate, data and thread count changes") {
         const std::vector< std::vector<unsigned int> > allele_counts = {
             {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0},
             {2, 2, 4, 1}, {3, 2, 3, 0}};
@@ -546,6 +635,7 @@ TEST_CASE("Testing the threaded likelihood matches the reference",
         std::shared_ptr<PopulationNode> a = root->get_child(0);
         std::shared_ptr<PopulationNode> leaf2 = root->get_child(1);
         std::shared_ptr<PopulationNode> u_node = root->get_child(2);
+        std::vector<BranchPartialsCache> caches;
         double u = 1.0;
         double v = 1.0;
         unsigned int nthreads = 3;
@@ -603,17 +693,29 @@ TEST_CASE("Testing the threaded likelihood matches the reference",
             const double got = get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
-                    correction, nthreads);
+                    correction, nthreads, &caches);
             REQUIRE(same_bits(got, expected));
+            // And again, unchanged
+            const double again = get_log_likelihood(
+                    *root, red_allele_counts, allele_counts, weights,
+                    allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
+                    correction, nthreads, &caches);
+            REQUIRE(same_bits(again, expected));
+            // And without caches
+            const double alone = get_log_likelihood(
+                    *root, red_allele_counts, allele_counts, weights,
+                    allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
+                    correction, nthreads);
+            REQUIRE(same_bits(alone, expected));
         }
 
-        // One thread
+        // One thread through the same caches
         const double single_expected = get_log_likelihood_for_pattern_range(
                 *root, red_allele_counts, allele_counts, weights, 0, 8, u, v, 1.0, 2.0, false);
         const double single = get_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights,
                 allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
-                correction, 1);
+                correction, 1, &caches);
         REQUIRE(same_bits(single, single_expected));
     }
 
@@ -629,16 +731,17 @@ TEST_CASE("Testing the threaded likelihood matches the reference",
                 1.0, 1.0, 1.0, 2.0, false, false, expected_correction);
         const double expected = reference_threaded_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights, 3, 1.0, 1.0);
+        std::vector<BranchPartialsCache> caches;
         double correction = 0.0;
         const double got = get_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights,
                 allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, true,
-                correction, 3);
+                correction, 3, &caches);
         REQUIRE(same_bits(got, expected));
         REQUIRE(same_bits(correction, expected_correction));
     }
 
-    SECTION("Testing a failure on any thread propagates and waits for the others") {
+    SECTION("Testing a failure on any thread propagates, waits for the others, and leaves the caches usable") {
         const std::vector< std::vector<unsigned int> > allele_counts = {
             {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0}};
         const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2};
@@ -647,6 +750,7 @@ TEST_CASE("Testing the threaded likelihood matches the reference",
         std::shared_ptr<PopulationNode> root = build_tree();
         std::shared_ptr<PopulationNode> u_node = root->get_child(2);
         std::shared_ptr<PopulationNode> leaf3 = u_node->get_child(0);
+        std::vector<BranchPartialsCache> caches;
         double correction = 0.0;
         const double expected = reference_threaded_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights, 3, 1.0, 1.0);
@@ -656,15 +760,147 @@ TEST_CASE("Testing the threaded likelihood matches the reference",
             REQUIRE_THROWS_AS(get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
-                    correction, 3), std::out_of_range);
+                    correction, 3, &caches), std::out_of_range);
             leaf3->set_index(3);
             const double got = get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
-                    correction, 3);
+                    correction, 3, &caches);
             REQUIRE(same_bits(got, expected));
         }
     }
 }
 
 #endif
+
+namespace {
+
+// Puts the process-wide cache budget back when a test ends, however it ends
+struct CacheBudgetGuard {
+    std::size_t saved;
+    CacheBudgetGuard() : saved(BranchCacheLedger::get_total_budget()) { }
+    ~CacheBudgetGuard() { BranchCacheLedger::set_total_budget(saved); }
+};
+
+std::size_t sum_of_cache_bytes(const std::vector< std::vector<BranchPartialsCache> > & trees) {
+    std::size_t total = 0;
+    for (const std::vector<BranchPartialsCache> & caches : trees) {
+        for (const BranchPartialsCache & cache : caches) {
+            total += cache.get_bytes();
+        }
+    }
+    return total;
+}
+
+} // namespace
+
+TEST_CASE("Testing the branch caches of several trees share one budget",
+        "[likelihood]") {
+
+    SECTION("Testing the bytes held by the caches of six trees together") {
+        CacheBudgetGuard guard;
+        const std::size_t baseline = BranchCacheLedger::get_bytes_held();
+        const unsigned int baseline_caches = BranchCacheLedger::get_number_of_caches();
+        const std::vector< std::vector<unsigned int> > allele_counts = {
+            {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0},
+            {2, 2, 4, 1}, {3, 2, 3, 0}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2, 4, 1};
+        const std::vector< std::vector<unsigned int> > red_allele_counts = {
+            {1, 0, 2, 1}, {0, 2, 1, 0}, {3, 0, 0, 0}, {0, 0, 2, 0}, {0, 1, 0, 1}, {2, 2, 0, 0},
+            {1, 1, 2, 0}, {0, 1, 1, 0}};
+        const unsigned int number_of_trees = 6;
+        std::vector< std::shared_ptr<PopulationNode> > roots;
+        for (unsigned int t = 0; t < number_of_trees; ++t) {
+            roots.push_back(build_tree());
+        }
+
+        // Every tree calculates a likelihood, with its own population sizes
+        // and thread count. The result must not depend on the cache, the
+        // caches together must hold what the ledger says, and with `strict`
+        // (a budget in force from the start) never more than the total.
+        // After a budget is lowered, caches give back their bytes only as
+        // each calculates in turn, so the total holds at the end of a round.
+        auto calculate_all = [&](std::vector< std::vector<BranchPartialsCache> > & trees,
+                unsigned int step, const bool strict) {
+            for (unsigned int t = 0; t < number_of_trees; ++t) {
+                roots.at(t)->get_child(1)->set_population_size(0.003 + (0.0001 * (t + step)));
+                const unsigned int nthreads = 1 + (t % 3);
+                double correction = 0.0;
+                const double expected = get_log_likelihood(
+                        *roots.at(t), red_allele_counts, allele_counts, weights,
+                        allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
+                        correction, nthreads);
+                const double got = get_log_likelihood(
+                        *roots.at(t), red_allele_counts, allele_counts, weights,
+                        allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
+                        correction, nthreads, &trees.at(t));
+                REQUIRE(same_bits(got, expected));
+                REQUIRE(BranchCacheLedger::get_bytes_held() - baseline == sum_of_cache_bytes(trees));
+                if (strict) {
+                    REQUIRE(BranchCacheLedger::get_bytes_held() <= BranchCacheLedger::get_total_budget());
+                }
+            }
+            REQUIRE(BranchCacheLedger::get_bytes_held() <= BranchCacheLedger::get_total_budget());
+        };
+
+        // Roomy: every tree keeps what it computes
+        std::size_t roomy = 0;
+        {
+            std::vector< std::vector<BranchPartialsCache> > trees(number_of_trees);
+            BranchCacheLedger::set_total_budget(baseline + LIKELIHOOD_CACHE_BUDGET_BYTES);
+            calculate_all(trees, 0, true);
+            calculate_all(trees, 1, true);
+            roomy = BranchCacheLedger::get_bytes_held() - baseline;
+            REQUIRE(roomy > 0);
+            REQUIRE(BranchCacheLedger::get_number_of_caches() > baseline_caches);
+        }
+        REQUIRE(BranchCacheLedger::get_bytes_held() == baseline);
+
+        // A third of that, in force from the start: the trees together stay
+        // within it at every moment, though each of them would hold more,
+        // and still hold something
+        const std::size_t tight = roomy / 3;
+        {
+            std::vector< std::vector<BranchPartialsCache> > trees(number_of_trees);
+            BranchCacheLedger::set_total_budget(baseline + tight);
+            for (unsigned int step = 0; step < 4; ++step) {
+                calculate_all(trees, step, true);
+                REQUIRE(BranchCacheLedger::get_bytes_held() > baseline);
+            }
+        }
+        REQUIRE(BranchCacheLedger::get_bytes_held() == baseline);
+
+        // A budget lowered while the caches are full: each gives back what
+        // it holds as it calculates, down to nothing when no entry fits
+        {
+            std::vector< std::vector<BranchPartialsCache> > trees(number_of_trees);
+            BranchCacheLedger::set_total_budget(baseline + LIKELIHOOD_CACHE_BUDGET_BYTES);
+            calculate_all(trees, 0, true);
+            BranchCacheLedger::set_total_budget(baseline + tight);
+            calculate_all(trees, 1, false);
+            REQUIRE(BranchCacheLedger::get_bytes_held() > baseline);
+            BranchCacheLedger::set_total_budget(baseline + 1);
+            calculate_all(trees, 2, false);
+            REQUIRE(BranchCacheLedger::get_bytes_held() == baseline);
+            BranchCacheLedger::set_total_budget(baseline + tight);
+            calculate_all(trees, 3, true);
+            REQUIRE(BranchCacheLedger::get_bytes_held() > baseline);
+        }
+
+        // Destroying the caches gives back their bytes
+        REQUIRE(BranchCacheLedger::get_bytes_held() == baseline);
+        REQUIRE(BranchCacheLedger::get_number_of_caches() == baseline_caches);
+    }
+
+    SECTION("Testing a cache's share is an even part of the total") {
+        CacheBudgetGuard guard;
+        const unsigned int baseline_caches = BranchCacheLedger::get_number_of_caches();
+        BranchCacheLedger::set_total_budget(1 << 20);
+        {
+            std::vector<BranchPartialsCache> caches(7);
+            REQUIRE(BranchCacheLedger::get_number_of_caches() == baseline_caches + 7);
+            REQUIRE(BranchCacheLedger::get_share() == (std::size_t)(1 << 20) / (baseline_caches + 7));
+        }
+        REQUIRE(BranchCacheLedger::get_number_of_caches() == baseline_caches);
+    }
+}
