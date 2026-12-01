@@ -21,6 +21,10 @@
 #define ECOEVOLITY_LIKELIHOOD_HPP
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <list>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -244,10 +248,119 @@ double get_log_likelihood_for_pattern_range(
 // patterns through the tree a tile at a time.
 const std::size_t LIKELIHOOD_TILE_BUDGET_BYTES = 16 << 20;
 
+// Memory budget for the branch partials kept between likelihoods by every
+// BranchPartialsCache in the process together (see BranchCacheLedger).
+const std::size_t LIKELIHOOD_CACHE_BUDGET_BYTES = 32 << 20;
+
+/**
+ * Process-wide accounting of the bytes held by all BranchPartialsCaches, so
+ * that memory does not grow with the number of trees (ecoevolity keeps one
+ * tree per comparison) or workers. The total is LIKELIHOOD_CACHE_BUDGET_BYTES
+ * unless a test sets it otherwise. Each cache admits an entry only if the
+ * bytes held by all caches stay within the total, and callers size each
+ * cache's own limit
+ * as an even share of the total (get_share()), so a cache that is no longer
+ * used gives its bytes back as the others evict. Thread safe.
+ */
+class BranchCacheLedger {
+    public:
+        static std::size_t get_total_budget();
+        // Affects every cache in the process; for tests
+        static void set_total_budget(std::size_t bytes);
+        static std::size_t get_bytes_held();
+        static unsigned int get_number_of_caches();
+        // The total divided evenly among the caches that exist
+        static std::size_t get_share();
+
+        // Used by BranchPartialsCache only
+        static bool try_reserve(std::size_t bytes);
+        static void release(std::size_t bytes);
+        static void add_cache();
+        static void remove_cache();
+};
+
+/**
+ * Top-of-branch partials kept between likelihood calculations, one cache
+ * per worker (pattern range).
+ *
+ * A branch's partials depend only on the subtree below its top (topology,
+ * child order, leaves, and every branch length and population size in it),
+ * the shared parameters and the patterns. They are reused when all of
+ * these match bit for bit, which most proposals allow for every branch
+ * off the path from the changed node to the root. The cache never holds
+ * more than its budget: admitting an entry evicts the least recently used
+ * ones as needed (a partial still in use stays alive through its shared
+ * owner), and an entry larger than the whole budget is not kept. Every
+ * byte held is also counted by BranchCacheLedger, which caps all caches
+ * together. Copies start empty.
+ */
+class BranchPartialsCache {
+    public:
+        BranchPartialsCache() {
+            BranchCacheLedger::add_cache();
+        }
+        BranchPartialsCache(const BranchPartialsCache&) {
+            BranchCacheLedger::add_cache();
+        }
+        BranchPartialsCache& operator=(const BranchPartialsCache&) {
+            this->clear();
+            return * this;
+        }
+        ~BranchPartialsCache() {
+            this->clear();
+            BranchCacheLedger::remove_cache();
+        }
+
+        // Starts a calculation: forgets every entry unless the shared
+        // parameters and the allele counts of the patterns (rows of both
+        // matrices from start to stop) are the ones the entries were
+        // computed from. Comparing the counts themselves means any change
+        // to the data, in place or not, empties the cache.
+        void begin(
+                const std::vector<uint64_t>& shared_key,
+                const std::vector< std::vector<unsigned int> >& red_allele_count_matrix,
+                const std::vector< std::vector<unsigned int> >& allele_count_matrix,
+                unsigned int start_index,
+                unsigned int stop_index,
+                std::size_t budget_bytes);
+        // The top partials for this key, marked most recently used, or null
+        std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> > find(
+                const std::vector<uint64_t>& key);
+        void insert(
+                const std::vector<uint64_t>& key,
+                const std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> >& top_partials);
+        void clear();
+
+        std::size_t get_bytes() const { return this->bytes_; }
+        std::size_t get_number_of_entries() const { return this->entries_.size(); }
+
+    private:
+        // Keys of the entries, most recently used first; they point at the
+        // keys stored in entries_, which never move.
+        typedef std::list<const std::vector<uint64_t> *> RecencyList;
+
+        struct Entry {
+            std::shared_ptr<const std::vector<BiallelicPatternProbabilityMatrix> > top_partials;
+            std::size_t bytes = 0;
+            RecencyList::iterator recency;
+        };
+
+        void evict_least_recently_used();
+
+        std::vector<uint64_t> shared_key_;
+        std::vector< std::vector<unsigned int> > red_allele_counts_;
+        std::vector< std::vector<unsigned int> > allele_counts_;
+        std::map<std::vector<uint64_t>, Entry> entries_;
+        RecencyList recency_;
+        std::size_t bytes_ = 0;
+        std::size_t budget_bytes_ = 0;
+};
+
 /**
  * Same result as get_log_likelihood_for_pattern_range(), computed node by
  * node: every pattern of a tile has its partials for a node computed
- * together, so each branch's work for those patterns runs back to back.
+ * together, so each branch's work for those patterns runs back to back. With
+ * a cache, branches whose partials it holds are not recomputed.
  *
  * The nodes' own partials are left untouched: the partials of a tile live in
  * local vectors, and nothing reads a node's partials after a likelihood
@@ -265,7 +378,9 @@ double get_log_likelihood_for_pattern_range_by_node(
         const double mutation_rate,
         const double ploidy,
         const bool markers_are_dominant,
-        const std::size_t tile_budget_bytes = LIKELIHOOD_TILE_BUDGET_BYTES
+        const std::size_t tile_budget_bytes = LIKELIHOOD_TILE_BUDGET_BYTES,
+        BranchPartialsCache * cache = nullptr,
+        const std::size_t cache_budget_bytes = LIKELIHOOD_CACHE_BUDGET_BYTES
         );
 
 double get_log_likelihood(
@@ -283,7 +398,8 @@ double get_log_likelihood(
         const bool state_frequencies_are_constrained,
         const bool constant_sites_removed,
         double& constant_log_likelihood_correction,
-        unsigned int nthreads = 1
+        unsigned int nthreads = 1,
+        std::vector<BranchPartialsCache> * caches = nullptr
         );
 
 #endif
