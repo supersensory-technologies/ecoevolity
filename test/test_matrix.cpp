@@ -632,8 +632,34 @@ TEST_CASE("Testing the conjugate poles of MatrixExponentiator",
     }
 }
 
-TEST_CASE("Testing copying BiallelicPatternProbabilityMatrix",
+TEST_CASE("Testing moving and copying BiallelicPatternProbabilityMatrix",
         "[BiallelicPatternProbabilityMatrix]") {
+
+    SECTION("Testing copy takes everything from the source, whatever this one held") {
+        BiallelicPatternProbabilityMatrix three(3, std::vector<double>(9, 0.25));
+        BiallelicPatternProbabilityMatrix missing(0, 0);
+        BiallelicPatternProbabilityMatrix two(2, 1);
+
+        BiallelicPatternProbabilityMatrix m;
+        m.copy(three);
+        REQUIRE(m.get_allele_count() == 3);
+        REQUIRE(m.get_pattern_prob_matrix() == three.get_pattern_prob_matrix());
+        REQUIRE(m.get_pattern_probability(0, 0) == 0.0);
+
+        m.copy(missing);
+        REQUIRE(m.get_allele_count() == 0);
+        REQUIRE(m.get_pattern_prob_matrix().empty());
+        REQUIRE(m.get_pattern_probability(0, 0) == 1.0);
+
+        m.copy(two);
+        REQUIRE(m.get_allele_count() == 2);
+        REQUIRE(m.get_pattern_prob_matrix() == two.get_pattern_prob_matrix());
+        REQUIRE(m.get_pattern_probability(0, 0) == 0.0);
+
+        m.copy(three);
+        REQUIRE(m.get_allele_count() == 3);
+        REQUIRE(m.get_pattern_prob_matrix() == three.get_pattern_prob_matrix());
+    }
 
     SECTION("Testing copy assignment brings the missing-data probability along") {
         BiallelicPatternProbabilityMatrix missing(0, 0);
@@ -649,6 +675,49 @@ TEST_CASE("Testing copying BiallelicPatternProbabilityMatrix",
         REQUIRE(m.get_allele_count() == 2);
         REQUIRE(m.get_pattern_prob_matrix() == two.get_pattern_prob_matrix());
         REQUIRE(m.get_pattern_probability(0, 0) == 0.0);
+    }
+
+    SECTION("Testing moves and the constructor taking a vector's storage") {
+        const std::vector<double> probs = {0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0};
+        std::vector<double> taken = probs;
+        BiallelicPatternProbabilityMatrix a(3, std::move(taken));
+        REQUIRE(a.get_allele_count() == 3);
+        REQUIRE(a.get_pattern_prob_matrix() == probs);
+        REQUIRE(a.get_pattern_probability(0, 0) == 0.0);
+
+        BiallelicPatternProbabilityMatrix b(std::move(a));
+        REQUIRE(b.get_allele_count() == 3);
+        REQUIRE(b.get_pattern_prob_matrix() == probs);
+
+        // Move assignment brings the missing-data probability along
+        BiallelicPatternProbabilityMatrix c(0, 0);
+        BiallelicPatternProbabilityMatrix d(2, 1);
+        d = std::move(c);
+        REQUIRE(d.get_allele_count() == 0);
+        REQUIRE(d.get_pattern_probability(0, 0) == 1.0);
+        d = std::move(b);
+        REQUIRE(d.get_allele_count() == 3);
+        REQUIRE(d.get_pattern_prob_matrix() == probs);
+        REQUIRE(d.get_pattern_probability(0, 0) == 0.0);
+
+        // Matrices move, not copy, through a vector
+        std::vector<BiallelicPatternProbabilityMatrix> ms;
+        for (unsigned int i = 0; i < 20; ++i) {
+            ms.push_back(BiallelicPatternProbabilityMatrix(3, probs));
+        }
+        for (const BiallelicPatternProbabilityMatrix & m : ms) {
+            REQUIRE(m.get_allele_count() == 3);
+            REQUIRE(m.get_pattern_prob_matrix() == probs);
+        }
+
+        std::vector<double> wrong_size(8, 0.1);
+        REQUIRE_THROWS_AS(BiallelicPatternProbabilityMatrix(3, std::move(wrong_size)), EcoevolityError);
+        std::vector<double> wrong_size_copied(8, 0.1);
+        REQUIRE_THROWS_AS(BiallelicPatternProbabilityMatrix(3, wrong_size_copied), EcoevolityError);
+        REQUIRE(wrong_size_copied.size() == 8);
+        BiallelicPatternProbabilityMatrix empty(0, std::vector<double>());
+        REQUIRE(empty.get_allele_count() == 0);
+        REQUIRE(empty.get_pattern_probability(0, 0) == 1.0);
     }
 }
 

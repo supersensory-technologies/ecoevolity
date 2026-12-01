@@ -2024,6 +2024,11 @@ class BaseTree {
             this->root_->restore_all_parameter_pointers();
         }
         virtual void restore_topology() {
+            // Scratch the nodes built up (solve factors) goes to the copy
+            // that takes their place
+            if (this->stored_root_ && this->root_) {
+                this->stored_root_->take_scratch_from(*this->root_);
+            }
             this->root_ = this->stored_root_;
             this->update_internal_node_indices();
         }

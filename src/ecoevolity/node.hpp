@@ -21,6 +21,7 @@
 #define ECOEVOLITY_NODE_HPP
 
 #include <memory>
+#include <utility>
 
 #include "basenode.hpp"
 #include "parameter.hpp"
@@ -432,6 +433,26 @@ class PopulationNode: public BaseNode<PopulationNode>{
                 n->add_child(child_iter->get_clade_clone());
             }
             return n;
+        }
+
+        /**
+         * Take over the solve factors of the clade of `source`, giving it
+         * this clade's (empty) ones in exchange: nodes are matched by
+         * position, and a node whose number of children differs from its
+         * partner's matches no further down. Used when a stored copy of the
+         * tree replaces the tree, so that the tree the likelihood is
+         * calculated on keeps the tables its predecessor built; they are
+         * checked against their inputs before reuse, so a mismatch costs
+         * only a rebuild.
+         */
+        void take_scratch_from(PopulationNode& source) {
+            std::swap(this->solve_cache_, source.solve_cache_);
+            if (this->children_.size() != source.children_.size()) {
+                return;
+            }
+            for (unsigned int i = 0; i < this->children_.size(); ++i) {
+                this->children_.at(i)->take_scratch_from(*source.children_.at(i));
+            }
         }
 
         /**

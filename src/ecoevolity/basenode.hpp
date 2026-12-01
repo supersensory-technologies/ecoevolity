@@ -157,6 +157,9 @@ class BaseNode : public std::enable_shared_from_this<DerivedNodeT> {
             }
             return c;
         }
+        // Node types with scratch that outlives a stored copy of the tree
+        // (see PopulationNode) hide this
+        void take_scratch_from(DerivedNodeT& source) { }
         virtual void copy_node_type_specific_members(std::shared_ptr<DerivedNodeT> other) const { }
 
         std::shared_ptr<DerivedNodeT> get_deep_copy() const {

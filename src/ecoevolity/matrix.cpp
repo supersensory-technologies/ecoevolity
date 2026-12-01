@@ -46,7 +46,13 @@ BiallelicPatternProbabilityMatrix::BiallelicPatternProbabilityMatrix(
 
 BiallelicPatternProbabilityMatrix::BiallelicPatternProbabilityMatrix(
                 unsigned int allele_count,
-                const std::vector<double>& pattern_probs) {
+                const std::vector<double>& pattern_probs) :
+        BiallelicPatternProbabilityMatrix(allele_count, std::vector<double>(pattern_probs)) {
+}
+
+BiallelicPatternProbabilityMatrix::BiallelicPatternProbabilityMatrix(
+                unsigned int allele_count,
+                std::vector<double>&& pattern_probs) {
     if (allele_count == 0) {
         ECOEVOLITY_ASSERT(pattern_probs.size() == 0);
         this->prob_missing_ = 1.0;
@@ -59,7 +65,7 @@ BiallelicPatternProbabilityMatrix::BiallelicPatternProbabilityMatrix(
                 "Allele count and pattern probability vector size mismatch in BiallelicPatternProbabilityMatrix constructor");
     }
     this->allele_count_ = allele_count;
-    this->pattern_prob_matrix_ = pattern_probs;
+    this->pattern_prob_matrix_ = std::move(pattern_probs);
     this->prob_missing_ = 0.0;
 }
 
@@ -105,9 +111,10 @@ void BiallelicPatternProbabilityMatrix::reset(unsigned int allele_count) {
 
 void BiallelicPatternProbabilityMatrix::copy(
         const BiallelicPatternProbabilityMatrix& m) {
-    this->resize(m.get_allele_count());
-    ECOEVOLITY_ASSERT(this->get_allele_count() == m.get_allele_count());
-    this->pattern_prob_matrix_ = m.get_pattern_prob_matrix();
+    // Everything is taken from m; sizing this one first (and zero-filling it)
+    // would only write the values twice.
+    this->allele_count_ = m.allele_count_;
+    this->pattern_prob_matrix_ = m.pattern_prob_matrix_;
     this->prob_missing_ = m.prob_missing_;
 }
 

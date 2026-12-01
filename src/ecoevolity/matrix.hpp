@@ -52,6 +52,14 @@ class BiallelicPatternProbabilityMatrix {
         BiallelicPatternProbabilityMatrix(
                 unsigned int allele_count,
                 const std::vector<double>& pattern_probs);
+        // The same, taking over the vector's storage
+        BiallelicPatternProbabilityMatrix(
+                unsigned int allele_count,
+                std::vector<double>&& pattern_probs);
+        // Moving takes over the storage (all members, prob_missing_ too);
+        // a moved-from matrix is only to be destroyed or assigned to.
+        BiallelicPatternProbabilityMatrix(BiallelicPatternProbabilityMatrix&&) = default;
+        BiallelicPatternProbabilityMatrix& operator=(BiallelicPatternProbabilityMatrix&&) = default;
         // Destructor
         // ~AlleleProbabilityMatrix();
         //
@@ -239,6 +247,12 @@ class QMatrixSolveCache {
             this->population_size_ = population_size;
             this->time_ = time;
             this->number_of_slots_ = 0;
+        }
+
+    public:
+        // The offsets with factors for the current inputs
+        unsigned int get_number_of_slots() const {
+            return this->number_of_slots_;
         }
 };
 
@@ -1384,7 +1398,7 @@ class MatrixExponentiator {
                 }
                 part.function(input);
                 for (unsigned int p = 0; p < lanes; ++p) {
-                    ys.push_back(BiallelicPatternProbabilityMatrix(N, results[p]));
+                    ys.push_back(BiallelicPatternProbabilityMatrix(N, std::move(results[p])));
                 }
                 first += lanes;
             }
@@ -1408,7 +1422,7 @@ class MatrixExponentiator {
                 y0.at(i) = _y1.at(i + 1);
             }
 
-            BiallelicPatternProbabilityMatrix y = BiallelicPatternProbabilityMatrix(N, y0);
+            BiallelicPatternProbabilityMatrix y = BiallelicPatternProbabilityMatrix(N, std::move(y0));
             return y;
         }
 

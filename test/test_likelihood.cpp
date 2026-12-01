@@ -1336,6 +1336,80 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
     }
 }
 
+TEST_CASE("Testing solve factors outlive a stored copy of the tree",
+        "[likelihood]") {
+
+    SECTION("Testing take_scratch_from() matches nodes by position") {
+        const std::vector< std::vector<unsigned int> > allele_counts = {
+            {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0}};
+        const std::vector< std::vector<unsigned int> > red_allele_counts = {
+            {1, 0, 2, 1}, {0, 2, 1, 0}, {3, 0, 0, 0}, {0, 0, 2, 0}, {0, 1, 0, 1}, {2, 2, 0, 0}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2};
+        std::shared_ptr<PopulationNode> root = build_tree();
+        const double expected = get_log_likelihood_for_pattern_range(
+                *root, red_allele_counts, allele_counts, weights, 0, 6, 1.0, 1.0, 1.0, 2.0, false);
+        std::shared_ptr<PopulationNode> a = root->get_child(0);
+        std::shared_ptr<PopulationNode> leaf2 = root->get_child(1);
+        std::shared_ptr<PopulationNode> u = root->get_child(2);
+        std::shared_ptr<PopulationNode> leaf0 = a->get_child(0);
+        for (std::shared_ptr<PopulationNode> node : {a, leaf2, u, leaf0}) {
+            REQUIRE(node->get_solve_cache().get_number_of_slots() > 0);
+        }
+
+        // A stored copy starts without tables ...
+        std::shared_ptr<PopulationNode> copy = root->get_copy();
+        for (unsigned int i = 0; i < 3; ++i) {
+            REQUIRE(copy->get_child(i)->get_solve_cache().get_number_of_slots() == 0);
+        }
+        // ... and takes them over, where a node of the copy has a partner
+        // with as many children; below a node that has not, nothing moves
+        copy->get_child(0)->remove_child(1);
+        copy->take_scratch_from(*root);
+        REQUIRE(copy->get_child(0)->get_solve_cache().get_number_of_slots() > 0);
+        REQUIRE(copy->get_child(1)->get_solve_cache().get_number_of_slots() > 0);
+        REQUIRE(copy->get_child(2)->get_solve_cache().get_number_of_slots() > 0);
+        REQUIRE(copy->get_child(2)->get_child(0)->get_solve_cache().get_number_of_slots() > 0);
+        REQUIRE(copy->get_child(0)->get_child(0)->get_solve_cache().get_number_of_slots() == 0);
+        REQUIRE(a->get_solve_cache().get_number_of_slots() == 0);
+        REQUIRE(leaf2->get_solve_cache().get_number_of_slots() == 0);
+        REQUIRE(u->get_solve_cache().get_number_of_slots() == 0);
+        REQUIRE(leaf0->get_solve_cache().get_number_of_slots() > 0);
+
+        // The tables are only reused for the inputs they were made for, so
+        // wherever they went the result is the same
+        std::shared_ptr<PopulationNode> full_copy = root->get_copy();
+        full_copy->take_scratch_from(*root);
+        full_copy->resize_all();
+        const double got = get_log_likelihood_for_pattern_range(
+                *full_copy, red_allele_counts, allele_counts, weights, 0, 6, 1.0, 1.0, 1.0, 2.0, false);
+        REQUIRE(same_bits(got, expected));
+    }
+
+    SECTION("Testing the tree the likelihood is calculated on keeps its tables when a move is rejected") {
+        BasePopulationTree tree("data/hemi129.nex", ' ', true, true);
+        tree.set_root_height(0.01);
+        tree.set_all_population_sizes(0.002);
+        const double first = tree.compute_log_likelihood(1);
+        PopulationNode & root = tree.get_mutable_root();
+        REQUIRE(root.get_number_of_children() == 2);
+        const unsigned int slots0 = root.get_child(0)->get_solve_cache().get_number_of_slots();
+        const unsigned int slots1 = root.get_child(1)->get_solve_cache().get_number_of_slots();
+        REQUIRE(slots0 > 0);
+        REQUIRE(slots1 > 0);
+
+        // A proposal that changes the root only, rejected: the stored copy
+        // that replaces the tree has the tables the tree had
+        tree.store_parameters();
+        tree.get_mutable_root().set_population_size(0.003);
+        tree.compute_log_likelihood(1);
+        tree.restore_parameters();
+        PopulationNode & restored_root = tree.get_mutable_root();
+        REQUIRE(restored_root.get_child(0)->get_solve_cache().get_number_of_slots() == slots0);
+        REQUIRE(restored_root.get_child(1)->get_solve_cache().get_number_of_slots() == slots1);
+        REQUIRE(same_bits(tree.compute_log_likelihood(1), first));
+    }
+}
+
 #ifdef BUILD_WITH_THREADS
 
 TEST_CASE("Testing trees keep no worker threads unless asked to",
