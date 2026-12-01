@@ -49,3 +49,22 @@ To use them:
     Before running the tests it will source all of the same files as
     `prep-tests.sh` to make sure any libraries dynamically linked to test-suite
     executable can be found.
+
+# Comparing the logs of two phycoeval builds
+
+`compare-logs.sh REF NEW` runs two phycoeval executables on the synthetic
+configs in `../test/data` with the same seed, at 1, 4 and 8 threads, and
+checks that the state, tree and operator logs of each pair of runs are
+byte-identical. The logs of one build are reproducible on one operating system
+at one thread count; they are not meant to match between operating systems
+(the C library's `log` and `exp` differ), so only builds made on the same
+machine with the same compiler are compared.
+
+Build both executables with `CXX="g++ -ffp-contract=off"` (or another
+compiler), so that nothing is fused into a multiply-add. Without it the
+compiler fuses multiplies and adds differently in code that has been
+reorganised or vectorised, and two commits that do the same arithmetic still
+differ in the last bits. The flag has to go in `CXX`, because `CMakeLists.txt`
+replaces `CMAKE_CXX_FLAGS`. The same recipe builds v1.1.2, so that a build of
+this code can be compared with the v1.1.2 release; the usage text of the
+script says more.
