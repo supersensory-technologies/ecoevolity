@@ -44,7 +44,8 @@
 # patterns) at 1 and 4 threads, and a data set with 396 patterns, missing
 # data and up to 48 alleles at 4 threads, where every thread gets patterns of
 # its own (the small data set splits unevenly and its threads have little to
-# do).
+# do). For a case with more than one thread the script checks that the
+# running phycoeval really has that many OS threads.
 #
 # usage: dev-tools/test-checkpoint-resume.sh PHYCOEVAL [REFERENCE-PHYCOEVAL]
 #
@@ -111,6 +112,33 @@ fail () { echo "FAIL: ${label:+[${label}] }$1"; failures=$((failures + 1)); }
 new_run_dir () {
     mkdir -p "${work_dir}/$1"
     cp "${data_dir}/${config_name}" "${data_dir}/${data_name}" "${work_dir}/$1/"
+}
+
+# Number of OS threads of process $1 (0 if it cannot be told)
+count_threads () {
+    if [ -d "/proc/$1/task" ]
+    then
+        ls "/proc/$1/task" | wc -l | tr -d ' '
+    else
+        ps -M -p "$1" 2>/dev/null | tail -n +2 | wc -l | tr -d ' '
+    fi
+}
+
+# With more than one thread configured, a running phycoeval (process $2) must
+# have started its workers; otherwise a threaded run proves nothing about
+# threads (a data set with fewer patterns than threads has no workers).
+check_workers () {
+    if [ "${nthreads}" -gt 1 ]
+    then
+        local threads
+        threads=$(count_threads "$2")
+        if [ "${threads}" -ge "${nthreads}" ]
+        then
+            pass "$1: ${threads} OS threads while running with ${nthreads} threads"
+        else
+            fail "$1: only ${threads} OS threads while running with ${nthreads} threads"
+        fi
+    fi
 }
 
 compare_logs () {
@@ -288,6 +316,7 @@ run_case () {
         kill -9 $pid
         fail "B1: run did not reach generation ${b1_wait}"
     fi
+    check_workers "B1" $pid
     kill -TERM $pid
     wait_for_exit $pid
     if [ $exit_status -eq 75 ]
@@ -334,6 +363,7 @@ run_case () {
         kill -9 $pid
         fail "B1: resumed run did not reach generation ${b1_resume_wait}"
     fi
+    check_workers "B1 resumed" $pid
     kill -INT $pid
     wait_for_exit $pid
     if [ $exit_status -eq 75 ]
@@ -375,6 +405,7 @@ run_case () {
         kill -9 $pid
         fail "B2: run did not reach generation ${b2_wait}"
     fi
+    check_workers "B2" $pid
     kill -KILL $pid
     wait_for_exit $pid
     echo "    killed, state log has $(wc -l < ${stem}-state-run-1.log) lines"
@@ -408,6 +439,7 @@ run_case () {
     pid=$!
     if wait_for_line "${stem}-state-run-1.log" "${b3_wait}" $pid
     then
+        check_workers "B3" $pid
         kill -INT $pid
     fi
     wait_for_exit $pid

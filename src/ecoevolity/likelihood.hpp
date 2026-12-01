@@ -29,10 +29,6 @@
 #include <string>
 #include <vector>
 
-#ifdef BUILD_WITH_THREADS
-#include <future>
-#endif
-
 #include "node.hpp"
 #include "matrix.hpp"
 #include "error.hpp"
@@ -415,6 +411,45 @@ double get_log_likelihood_for_pattern_range_by_node(
         const std::size_t cache_budget_bytes = LIKELIHOOD_CACHE_BUDGET_BYTES
         );
 
+class LikelihoodPool;
+
+/**
+ * What a tree keeps between likelihood calculations: a BranchPartialsCache
+ * per worker and, when threaded, the worker threads themselves, each with
+ * its own copy of the tree that is brought up to date from the tree's at
+ * every calculation rather than rebuilt (so it keeps its scratch too).
+ * The threads start with the first threaded calculation, are replaced if
+ * the number of workers changes, and are stopped, each freeing its own
+ * copy, when the workspace is reset or destroyed. Copies of a workspace
+ * start empty, but keep the setting of set_keep_workers().
+ *
+ * By default every threaded calculation starts its workers and stops them
+ * again at its end, as a program with many trees needs (ecoevolity has one
+ * per comparison); set_keep_workers(true) keeps them, for a program with
+ * one tree (phycoeval).
+ */
+class LikelihoodWorkspace {
+    public:
+        LikelihoodWorkspace();
+        LikelihoodWorkspace(const LikelihoodWorkspace&);
+        LikelihoodWorkspace& operator=(const LikelihoodWorkspace&);
+        ~LikelihoodWorkspace();
+
+        // Stops the workers and forgets every cached partial
+        void reset();
+
+        // Whether the worker threads stay between calculations or (the
+        // default) last for one calculation only
+        void set_keep_workers(const bool keep) { this->keep_workers_ = keep; }
+        bool keeps_workers() const { return this->keep_workers_; }
+
+        std::vector<BranchPartialsCache> caches;
+        std::unique_ptr<LikelihoodPool> pool;
+
+    private:
+        bool keep_workers_ = false;
+};
+
 double get_log_likelihood(
         PopulationNode& root,
         const std::vector< std::vector<unsigned int> >& red_allele_count_matrix,
@@ -431,7 +466,7 @@ double get_log_likelihood(
         const bool constant_sites_removed,
         double& constant_log_likelihood_correction,
         unsigned int nthreads = 1,
-        std::vector<BranchPartialsCache> * caches = nullptr
+        LikelihoodWorkspace * workspace = nullptr
         );
 
 #endif

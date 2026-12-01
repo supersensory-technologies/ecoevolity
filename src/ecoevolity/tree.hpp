@@ -62,10 +62,11 @@ class BasePopulationTree : public BaseTree<PopulationNode> {
         std::vector< std::vector<unsigned int> > unique_allele_counts_;
         std::vector<unsigned int> unique_allele_count_weights_;
 
-        // Branch partials kept between likelihood calculations, one cache
-        // per worker; each checks the data it was filled from, and copies of
-        // the tree start with empty caches.
-        std::vector<BranchPartialsCache> branch_partials_caches_;
+        // Kept between likelihood calculations: a branch partials cache per
+        // worker (each checks the data it was filled from) and the worker
+        // threads with their copies of the tree. Copies of the tree start
+        // with an empty workspace, and the threads stop with the tree.
+        LikelihoodWorkspace likelihood_workspace_;
 
         // methods
         void process_and_vet_initialized_data(
@@ -283,6 +284,20 @@ class BasePopulationTree : public BaseTree<PopulationNode> {
         double get_likelihood_correction(bool force = false);
 
         double compute_log_likelihood(const unsigned int nthreads = 1);
+
+        /**
+         * Whether the worker threads of a threaded likelihood calculation
+         * stay (with their copies of the tree) until the tree is destroyed, or
+         * (the default) last for one calculation only. Trees that exist in
+         * numbers, like the comparisons of ecoevolity, must not keep their
+         * threads.
+         */
+        void set_keep_likelihood_workers(const bool keep) {
+            this->likelihood_workspace_.set_keep_workers(keep);
+        }
+        const LikelihoodWorkspace& get_likelihood_workspace() const {
+            return this->likelihood_workspace_;
+        }
 
         double get_derived_class_component_of_log_prior_density() const;
         double compute_log_prior_density_of_state_frequencies() const;

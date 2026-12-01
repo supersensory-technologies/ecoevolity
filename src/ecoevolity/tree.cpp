@@ -2173,7 +2173,7 @@ double BasePopulationTree::compute_log_likelihood(
             this->constant_sites_removed(),
             constant_pattern_lnl_correction,
             nthreads,
-            &this->branch_partials_caches_);
+            &this->likelihood_workspace_);
 
     if (this->constant_sites_removed()) {
         //////////////////////////////////////////////////////////////////////

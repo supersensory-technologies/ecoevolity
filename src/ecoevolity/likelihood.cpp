@@ -28,6 +28,14 @@
 #include "likelihood.hpp"
 #include "checkpoint.hpp"
 
+#ifdef BUILD_WITH_THREADS
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
+#endif
+
 const static MatrixExponentiator matrix_exponentiator;
 
 std::string get_arithmetic_fingerprint(const kernel_dispatch::Kernel & kernel) {
@@ -1679,6 +1687,185 @@ double get_log_likelihood_for_pattern_range_by_node(
     }
 }
 
+#ifdef BUILD_WITH_THREADS
+
+/**
+ * Worker threads that wait between likelihood calculations. Worker i keeps
+ * a copy of the tree in clones_[i] (made and freed by that worker, which
+ * brings it up to date at the start of each job), so its allocations stay
+ * with its thread and its scratch survives from one calculation to the
+ * next.
+ *
+ * run() hands the same job to every worker, runs main_job on the calling
+ * thread meanwhile, and returns only when every worker has finished, so
+ * everything a job refers to need only outlive the call, and a failure on
+ * any thread leaves no worker running. Destroying the pool stops and joins
+ * the workers; none is ever detached.
+ */
+class LikelihoodPool {
+    public:
+        typedef std::function<double(unsigned int, std::shared_ptr<PopulationNode>&)> WorkerJob;
+
+        explicit LikelihoodPool(unsigned int number_of_workers) :
+                clones_(number_of_workers),
+                results_(number_of_workers, 0.0),
+                errors_(number_of_workers) {
+            try {
+                for (unsigned int i = 0; i < number_of_workers; ++i) {
+                    this->threads_.emplace_back(&LikelihoodPool::work, this, i);
+                }
+            }
+            catch (...) {
+                this->stop();
+                throw;
+            }
+        }
+        LikelihoodPool(const LikelihoodPool&) = delete;
+        LikelihoodPool& operator=(const LikelihoodPool&) = delete;
+        ~LikelihoodPool() {
+            this->stop();
+        }
+
+        unsigned int get_number_of_workers() const {
+            return this->clones_.size();
+        }
+
+        // The sum, in the order main, worker 0, worker 1, ...
+        double run(
+                const WorkerJob& worker_job,
+                const std::function<double()>& main_job) {
+            {
+                std::lock_guard<std::mutex> lock(this->mutex_);
+                this->job_ = &worker_job;
+                this->pending_ = this->threads_.size();
+                ++this->epoch_;
+            }
+            this->work_cv_.notify_all();
+
+            double main_result = 0.0;
+            std::exception_ptr main_error;
+            try {
+                main_result = main_job();
+            }
+            catch (...) {
+                main_error = std::current_exception();
+            }
+
+            {
+                std::unique_lock<std::mutex> lock(this->mutex_);
+                this->done_cv_.wait(lock, [this] { return this->pending_ == 0; });
+                this->job_ = nullptr;
+            }
+            std::exception_ptr worker_error;
+            for (std::exception_ptr& e : this->errors_) {
+                if (e && (! worker_error)) {
+                    worker_error = e;
+                }
+                e = nullptr;
+            }
+            if (main_error) {
+                std::rethrow_exception(main_error);
+            }
+            if (worker_error) {
+                std::rethrow_exception(worker_error);
+            }
+            double log_likelihood = 0.0;
+            log_likelihood += main_result;
+            for (double r : this->results_) {
+                log_likelihood += r;
+            }
+            return log_likelihood;
+        }
+
+    private:
+        void work(unsigned int index) {
+            unsigned long seen_epoch = 0;
+            for (;;) {
+                const WorkerJob * job = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(this->mutex_);
+                    this->work_cv_.wait(lock, [this, seen_epoch] {
+                            return this->stopping_ || (this->epoch_ != seen_epoch);
+                    });
+                    if (this->stopping_) {
+                        break;
+                    }
+                    seen_epoch = this->epoch_;
+                    job = this->job_;
+                }
+                double result = 0.0;
+                std::exception_ptr error;
+                try {
+                    result = (*job)(index, this->clones_.at(index));
+                }
+                catch (...) {
+                    error = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(this->mutex_);
+                    this->results_.at(index) = result;
+                    this->errors_.at(index) = error;
+                    --this->pending_;
+                    if (this->pending_ == 0) {
+                        this->done_cv_.notify_one();
+                    }
+                }
+            }
+            // Freed by the thread that allocated it
+            this->clones_.at(index).reset();
+        }
+
+        void stop() {
+            {
+                std::lock_guard<std::mutex> lock(this->mutex_);
+                this->stopping_ = true;
+            }
+            this->work_cv_.notify_all();
+            for (std::thread& t : this->threads_) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+            this->threads_.clear();
+        }
+
+        std::vector<std::thread> threads_;
+        std::vector< std::shared_ptr<PopulationNode> > clones_;
+        std::vector<double> results_;
+        std::vector<std::exception_ptr> errors_;
+        std::mutex mutex_;
+        std::condition_variable work_cv_;
+        std::condition_variable done_cv_;
+        const WorkerJob * job_ = nullptr;
+        unsigned long epoch_ = 0;
+        std::size_t pending_ = 0;
+        bool stopping_ = false;
+};
+
+#else
+
+class LikelihoodPool { };
+
+#endif
+
+LikelihoodWorkspace::LikelihoodWorkspace() { }
+
+LikelihoodWorkspace::LikelihoodWorkspace(const LikelihoodWorkspace& other) :
+        keep_workers_(other.keep_workers_) { }
+
+LikelihoodWorkspace& LikelihoodWorkspace::operator=(const LikelihoodWorkspace& other) {
+    this->reset();
+    this->keep_workers_ = other.keep_workers_;
+    return * this;
+}
+
+LikelihoodWorkspace::~LikelihoodWorkspace() { }
+
+void LikelihoodWorkspace::reset() {
+    this->pool.reset();
+    this->caches.clear();
+}
+
 double get_log_likelihood(
         PopulationNode& root,
         const std::vector< std::vector<unsigned int> >& red_allele_count_matrix,
@@ -1695,8 +1882,9 @@ double get_log_likelihood(
         const bool constant_sites_removed,
         double& constant_log_likelihood_correction,
         unsigned int nthreads,
-        std::vector<BranchPartialsCache> * caches
+        LikelihoodWorkspace * workspace
         ) {
+    std::vector<BranchPartialsCache> * caches = workspace ? &workspace->caches : nullptr;
 #ifdef BUILD_WITH_THREADS
     if (nthreads < 2) {
 #endif
@@ -1735,37 +1923,47 @@ double get_log_likelihood(
                 cache_budget_bytes);
 #ifdef BUILD_WITH_THREADS
     }
-    double log_likelihood = 0.0;
     const unsigned int npatterns = pattern_weights.size();
     if (npatterns < nthreads) {
         nthreads = npatterns;
     }
     const unsigned int batch_size = npatterns / nthreads;
-    unsigned int start_idx = 0;
+    const unsigned int number_of_workers = nthreads - 1;
     // One cache per worker, sized before any worker starts (resizing
     // would move caches a running worker uses).
     if (caches && (caches->size() != nthreads)) {
         caches->resize(nthreads);
     }
     const std::size_t cache_budget_bytes = BranchCacheLedger::get_share();
-    // Clones are declared first so they outlive the futures: if anything
-    // below throws, the futures' destructors wait for the workers before
-    // the clones they use are freed.
-    std::vector< std::shared_ptr<PopulationNode> > root_clones(nthreads - 1);
-    std::vector< std::future<double> > threads(nthreads - 1);
+    // Without a workspace to keep them in, or when it keeps no workers, the
+    // workers last for this call only.
+    LikelihoodWorkspace temporary_workspace;
+    LikelihoodWorkspace& pool_owner =
+            (workspace && workspace->keeps_workers()) ? *workspace : temporary_workspace;
+    if ((! pool_owner.pool) || (pool_owner.pool->get_number_of_workers() != number_of_workers)) {
+        pool_owner.pool.reset();
+        pool_owner.pool.reset(new LikelihoodPool(number_of_workers));
+    }
 
-    // Launch nthreads - 1 threads
-    for (unsigned int i = 0; i < (nthreads - 1); ++i) {
-        root_clones.at(i) = root.get_clade_clone();
-        threads.at(i) = std::async(
-                std::launch::async,
-                get_log_likelihood_for_pattern_range_by_node,
-                std::ref(*root_clones.at(i)),
-                std::cref(red_allele_count_matrix),
-                std::cref(allele_count_matrix),
-                std::cref(pattern_weights),
-                start_idx,
-                start_idx + batch_size,
+    // Worker i takes patterns [i * batch_size, (i + 1) * batch_size) and the
+    // calling thread the rest, as ever; the total is summed in the same
+    // order.
+    LikelihoodPool::WorkerJob worker_job = [&](
+            unsigned int i,
+            std::shared_ptr<PopulationNode>& clone) {
+        if (clone) {
+            clone->copy_clade_values_from(root);
+        }
+        else {
+            clone = root.get_worker_clade_clone();
+        }
+        return get_log_likelihood_for_pattern_range_by_node(
+                *clone,
+                red_allele_count_matrix,
+                allele_count_matrix,
+                pattern_weights,
+                i * batch_size,
+                (i + 1) * batch_size,
                 u,
                 v,
                 mutation_rate,
@@ -1773,45 +1971,39 @@ double get_log_likelihood(
                 markers_are_dominant,
                 LIKELIHOOD_TILE_BUDGET_BYTES,
                 caches ? &caches->at(i) : nullptr,
-                cache_budget_bytes
-                );
-        start_idx += batch_size;
-    }
-
-    // Use the main thread as the last thread
-    if (constant_sites_removed) {
-        compute_constant_pattern_log_likelihood_correction(
+                cache_budget_bytes);
+    };
+    // The calling thread is the last worker
+    std::function<double()> main_job = [&]() {
+        if (constant_sites_removed) {
+            compute_constant_pattern_log_likelihood_correction(
+                    root,
+                    unique_allele_counts,
+                    unique_allele_count_weights,
+                    u,
+                    v,
+                    mutation_rate,
+                    ploidy,
+                    markers_are_dominant,
+                    state_frequencies_are_constrained,
+                    constant_log_likelihood_correction);
+        }
+        return get_log_likelihood_for_pattern_range_by_node(
                 root,
-                unique_allele_counts,
-                unique_allele_count_weights,
+                red_allele_count_matrix,
+                allele_count_matrix,
+                pattern_weights,
+                number_of_workers * batch_size,
+                pattern_weights.size(),
                 u,
                 v,
                 mutation_rate,
                 ploidy,
                 markers_are_dominant,
-                state_frequencies_are_constrained,
-                constant_log_likelihood_correction);
-    }
-    log_likelihood += get_log_likelihood_for_pattern_range_by_node(
-            root,
-            red_allele_count_matrix,
-            allele_count_matrix,
-            pattern_weights,
-            start_idx,
-            pattern_weights.size(),
-            u,
-            v,
-            mutation_rate,
-            ploidy,
-            markers_are_dominant,
-            LIKELIHOOD_TILE_BUDGET_BYTES,
-            caches ? &caches->at(nthreads - 1) : nullptr,
-            cache_budget_bytes);
-
-    // Join the launched threads
-    for (auto &t : threads) {
-        log_likelihood += t.get();
-    }
-    return log_likelihood;
+                LIKELIHOOD_TILE_BUDGET_BYTES,
+                caches ? &caches->at(nthreads - 1) : nullptr,
+                cache_budget_bytes);
+    };
+    return pool_owner.pool->run(worker_job, main_job);
 #endif
 }
