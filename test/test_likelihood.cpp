@@ -898,10 +898,10 @@ double reference_threaded_log_likelihood(
 
 } // namespace
 
-TEST_CASE("Testing the threaded likelihood with kept caches matches the reference",
+TEST_CASE("Testing the likelihood with kept worker threads matches the reference",
         "[likelihood]") {
 
-    SECTION("Testing caches kept through tree, rate, data and thread count changes") {
+    SECTION("Testing a workspace kept through tree, rate, data and thread count changes") {
         const std::vector< std::vector<unsigned int> > allele_counts = {
             {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0},
             {2, 2, 4, 1}, {3, 2, 3, 0}};
@@ -913,7 +913,7 @@ TEST_CASE("Testing the threaded likelihood with kept caches matches the referenc
         std::shared_ptr<PopulationNode> a = root->get_child(0);
         std::shared_ptr<PopulationNode> leaf2 = root->get_child(1);
         std::shared_ptr<PopulationNode> u_node = root->get_child(2);
-        std::vector<BranchPartialsCache> caches;
+        LikelihoodWorkspace workspace;
         double u = 1.0;
         double v = 1.0;
         unsigned int nthreads = 3;
@@ -971,15 +971,15 @@ TEST_CASE("Testing the threaded likelihood with kept caches matches the referenc
             const double got = get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
-                    correction, nthreads, &caches);
+                    correction, nthreads, &workspace);
             REQUIRE(same_bits(got, expected));
             // And again, unchanged
             const double again = get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
-                    correction, nthreads, &caches);
+                    correction, nthreads, &workspace);
             REQUIRE(same_bits(again, expected));
-            // And without caches
+            // And without a workspace
             const double alone = get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
@@ -987,13 +987,13 @@ TEST_CASE("Testing the threaded likelihood with kept caches matches the referenc
             REQUIRE(same_bits(alone, expected));
         }
 
-        // One thread through the same caches
+        // One thread through the same workspace
         const double single_expected = get_log_likelihood_for_pattern_range(
                 *root, red_allele_counts, allele_counts, weights, 0, 8, u, v, 1.0, 2.0, false);
         const double single = get_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights,
                 allele_counts, weights, u, v, 1.0, 2.0, false, false, false,
-                correction, 1, &caches);
+                correction, 1, &workspace);
         REQUIRE(same_bits(single, single_expected));
     }
 
@@ -1009,17 +1009,17 @@ TEST_CASE("Testing the threaded likelihood with kept caches matches the referenc
                 1.0, 1.0, 1.0, 2.0, false, false, expected_correction);
         const double expected = reference_threaded_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights, 3, 1.0, 1.0);
-        std::vector<BranchPartialsCache> caches;
+        LikelihoodWorkspace workspace;
         double correction = 0.0;
         const double got = get_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights,
                 allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, true,
-                correction, 3, &caches);
+                correction, 3, &workspace);
         REQUIRE(same_bits(got, expected));
         REQUIRE(same_bits(correction, expected_correction));
     }
 
-    SECTION("Testing a failure on any thread propagates, waits for the others, and leaves the caches usable") {
+    SECTION("Testing a failure on any thread propagates, waits for the others, and leaves the workspace usable") {
         const std::vector< std::vector<unsigned int> > allele_counts = {
             {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}, {1, 1, 1, 1}, {3, 2, 4, 0}};
         const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2};
@@ -1028,7 +1028,7 @@ TEST_CASE("Testing the threaded likelihood with kept caches matches the referenc
         std::shared_ptr<PopulationNode> root = build_tree();
         std::shared_ptr<PopulationNode> u_node = root->get_child(2);
         std::shared_ptr<PopulationNode> leaf3 = u_node->get_child(0);
-        std::vector<BranchPartialsCache> caches;
+        LikelihoodWorkspace workspace;
         double correction = 0.0;
         const double expected = reference_threaded_log_likelihood(
                 *root, red_allele_counts, allele_counts, weights, 3, 1.0, 1.0);
@@ -1038,18 +1038,171 @@ TEST_CASE("Testing the threaded likelihood with kept caches matches the referenc
             REQUIRE_THROWS_AS(get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
-                    correction, 3, &caches), std::out_of_range);
+                    correction, 3, &workspace), std::out_of_range);
             leaf3->set_index(3);
             const double got = get_log_likelihood(
                     *root, red_allele_counts, allele_counts, weights,
                     allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
-                    correction, 3, &caches);
+                    correction, 3, &workspace);
             REQUIRE(same_bits(got, expected));
         }
+    }
+
+    SECTION("Testing a copy of a workspace starts empty and a workspace can be reset") {
+        const std::vector< std::vector<unsigned int> > allele_counts = {
+            {3, 2, 4, 1}, {0, 2, 4, 1}, {3, 0, 0, 1}, {0, 0, 4, 0}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1};
+        const std::vector< std::vector<unsigned int> > red_allele_counts = {
+            {1, 0, 2, 1}, {0, 2, 1, 0}, {3, 0, 0, 0}, {0, 0, 2, 0}};
+        std::shared_ptr<PopulationNode> root = build_tree();
+        double correction = 0.0;
+        LikelihoodWorkspace workspace;
+        workspace.set_keep_workers(true);
+        const double expected = reference_threaded_log_likelihood(
+                *root, red_allele_counts, allele_counts, weights, 2, 1.0, 1.0);
+        REQUIRE(same_bits(get_log_likelihood(
+                *root, red_allele_counts, allele_counts, weights,
+                allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
+                correction, 2, &workspace), expected));
+        REQUIRE(workspace.caches.size() == 2);
+        REQUIRE((workspace.pool != nullptr));
+
+        LikelihoodWorkspace copy(workspace);
+        REQUIRE(copy.caches.empty());
+        REQUIRE(! copy.pool);
+        REQUIRE(same_bits(get_log_likelihood(
+                *root, red_allele_counts, allele_counts, weights,
+                allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
+                correction, 2, &copy), expected));
+
+        LikelihoodWorkspace assigned;
+        assigned = workspace;
+        REQUIRE(assigned.caches.empty());
+        REQUIRE(! assigned.pool);
+
+        workspace.reset();
+        REQUIRE(workspace.caches.empty());
+        REQUIRE(! workspace.pool);
+        REQUIRE(same_bits(get_log_likelihood(
+                *root, red_allele_counts, allele_counts, weights,
+                allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
+                correction, 2, &workspace), expected));
     }
 }
 
 #endif
+
+namespace {
+
+// Both clades have the same shape, leaf indices, heights and population
+// sizes, bit for bit
+void require_same_clade(const PopulationNode& x, const PopulationNode& y) {
+    REQUIRE(x.get_number_of_children() == y.get_number_of_children());
+    REQUIRE(x.get_height() == y.get_height());
+    REQUIRE(x.get_population_size() == y.get_population_size());
+    if (x.is_leaf()) {
+        REQUIRE(x.get_index() == y.get_index());
+    }
+    for (unsigned int i = 0; i < x.get_number_of_children(); ++i) {
+        require_same_clade(*x.get_child(i), *y.get_child(i));
+    }
+}
+
+} // namespace
+
+TEST_CASE("Test worker clade clones of PopulationNode", "[PopulationNode]") {
+
+    SECTION("Testing a clone shares nothing and is kept in step with its source") {
+        std::shared_ptr<PopulationNode> root = std::make_shared<PopulationNode>("root", 1.0);
+        std::shared_ptr<PopulationNode> a = std::make_shared<PopulationNode>("a", 0.5);
+        std::shared_ptr<PopulationNode> b = std::make_shared<PopulationNode>("b", 0.25);
+        std::shared_ptr<PopulationNode> leaf0 = std::make_shared<PopulationNode>(0, "leaf 0", 0.0);
+        std::shared_ptr<PopulationNode> leaf1 = std::make_shared<PopulationNode>(1, "leaf 1", 0.0);
+        std::shared_ptr<PopulationNode> leaf2 = std::make_shared<PopulationNode>(2, "leaf 2", 0.0);
+        std::shared_ptr<PopulationNode> leaf3 = std::make_shared<PopulationNode>(3, "leaf 3", 0.0);
+        root->add_child(a);
+        root->add_child(b);
+        a->add_child(leaf0);
+        a->add_child(leaf1);
+        b->add_child(leaf2);
+        b->add_child(leaf3);
+        root->set_population_size(0.01);
+        a->set_population_size(0.02);
+        b->set_population_size(0.03);
+        leaf0->set_population_size(0.004);
+        leaf1->set_population_size(0.005);
+        leaf2->set_population_size(0.006);
+        leaf3->set_population_size(0.007);
+
+        std::shared_ptr<PopulationNode> clone = root->get_worker_clade_clone();
+        REQUIRE(clone != root);
+        REQUIRE(clone->is_root());
+        require_same_clade(*root, *clone);
+        REQUIRE(clone->get_height_parameter() != root->get_height_parameter());
+        REQUIRE(clone->get_population_size_parameter() != root->get_population_size_parameter());
+        REQUIRE(clone->get_child(0)->get_parent() == clone);
+        REQUIRE(clone->get_child(0)->get_length() == root->get_child(0)->get_length());
+
+        // Nothing is shared: changing the source does not move the clone
+        a->set_height(0.4);
+        leaf3->set_population_size(0.5);
+        REQUIRE(clone->get_child(0)->get_height() == 0.5);
+        REQUIRE(clone->get_child(1)->get_child(1)->get_population_size() == 0.007);
+
+        // Values are copied across, and the nodes are the ones already there
+        std::vector< std::shared_ptr<PopulationNode> > before;
+        before.push_back(clone);
+        before.push_back(clone->get_child(0));
+        before.push_back(clone->get_child(1));
+        before.push_back(clone->get_child(0)->get_child(0));
+        before.push_back(clone->get_child(1)->get_child(1));
+        clone->copy_clade_values_from(*root);
+        require_same_clade(*root, *clone);
+        REQUIRE(clone == before.at(0));
+        REQUIRE(clone->get_child(0) == before.at(1));
+        REQUIRE(clone->get_child(1) == before.at(2));
+        REQUIRE(clone->get_child(0)->get_child(0) == before.at(3));
+        REQUIRE(clone->get_child(1)->get_child(1) == before.at(4));
+
+        // Child order and leaf indices follow the source
+        root->remove_child(a);
+        root->add_child(a);
+        leaf0->set_index(5);
+        clone->copy_clade_values_from(*root);
+        require_same_clade(*root, *clone);
+        // (nodes are matched by position, so these are the same nodes, with
+        // the other children's values now)
+        REQUIRE(clone->get_child(0) == before.at(1));
+        REQUIRE(clone->get_child(1) == before.at(2));
+
+        // A leaf moves under another node and back: the nodes whose number
+        // of children changed get new children, the rest are kept
+        b->remove_child(leaf3);
+        a->add_child(leaf3);
+        clone->copy_clade_values_from(*root);
+        require_same_clade(*root, *clone);
+        REQUIRE(clone->get_child(0)->get_number_of_children() == 1);
+        REQUIRE(clone->get_child(1)->get_number_of_children() == 3);
+        REQUIRE(clone->get_child(0)->get_parent() == clone);
+        a->remove_child(leaf3);
+        b->add_child(leaf3);
+        clone->copy_clade_values_from(*root);
+        require_same_clade(*root, *clone);
+
+        // A node loses its children altogether, then gets them back
+        a->remove_child(leaf0);
+        a->remove_child(leaf1);
+        a->set_index(7);
+        clone->copy_clade_values_from(*root);
+        require_same_clade(*root, *clone);
+        REQUIRE(clone->get_child(1)->is_leaf());
+        a->add_child(leaf0);
+        a->add_child(leaf1);
+        clone->copy_clade_values_from(*root);
+        require_same_clade(*root, *clone);
+        REQUIRE(clone->get_child(1)->get_number_of_children() == 2);
+    }
+}
 
 namespace {
 
@@ -1060,10 +1213,10 @@ struct CacheBudgetGuard {
     ~CacheBudgetGuard() { BranchCacheLedger::set_total_budget(saved); }
 };
 
-std::size_t sum_of_cache_bytes(const std::vector< std::vector<BranchPartialsCache> > & trees) {
+std::size_t sum_of_cache_bytes(const std::vector<LikelihoodWorkspace> & workspaces) {
     std::size_t total = 0;
-    for (const std::vector<BranchPartialsCache> & caches : trees) {
-        for (const BranchPartialsCache & cache : caches) {
+    for (const LikelihoodWorkspace & workspace : workspaces) {
+        for (const BranchPartialsCache & cache : workspace.caches) {
             total += cache.get_bytes();
         }
     }
@@ -1098,7 +1251,7 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
         // (a budget in force from the start) never more than the total.
         // After a budget is lowered, caches give back their bytes only as
         // each calculates in turn, so the total holds at the end of a round.
-        auto calculate_all = [&](std::vector< std::vector<BranchPartialsCache> > & trees,
+        auto calculate_all = [&](std::vector<LikelihoodWorkspace> & workspaces,
                 unsigned int step, const bool strict) {
             for (unsigned int t = 0; t < number_of_trees; ++t) {
                 roots.at(t)->get_child(1)->set_population_size(0.003 + (0.0001 * (t + step)));
@@ -1111,9 +1264,9 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
                 const double got = get_log_likelihood(
                         *roots.at(t), red_allele_counts, allele_counts, weights,
                         allele_counts, weights, 1.0, 1.0, 1.0, 2.0, false, false, false,
-                        correction, nthreads, &trees.at(t));
+                        correction, nthreads, &workspaces.at(t));
                 REQUIRE(same_bits(got, expected));
-                REQUIRE(BranchCacheLedger::get_bytes_held() - baseline == sum_of_cache_bytes(trees));
+                REQUIRE(BranchCacheLedger::get_bytes_held() - baseline == sum_of_cache_bytes(workspaces));
                 if (strict) {
                     REQUIRE(BranchCacheLedger::get_bytes_held() <= BranchCacheLedger::get_total_budget());
                 }
@@ -1124,10 +1277,10 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
         // Roomy: every tree keeps what it computes
         std::size_t roomy = 0;
         {
-            std::vector< std::vector<BranchPartialsCache> > trees(number_of_trees);
+            std::vector<LikelihoodWorkspace> workspaces(number_of_trees);
             BranchCacheLedger::set_total_budget(baseline + LIKELIHOOD_CACHE_BUDGET_BYTES);
-            calculate_all(trees, 0, true);
-            calculate_all(trees, 1, true);
+            calculate_all(workspaces, 0, true);
+            calculate_all(workspaces, 1, true);
             roomy = BranchCacheLedger::get_bytes_held() - baseline;
             REQUIRE(roomy > 0);
             REQUIRE(BranchCacheLedger::get_number_of_caches() > baseline_caches);
@@ -1139,10 +1292,10 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
         // and still hold something
         const std::size_t tight = roomy / 3;
         {
-            std::vector< std::vector<BranchPartialsCache> > trees(number_of_trees);
+            std::vector<LikelihoodWorkspace> workspaces(number_of_trees);
             BranchCacheLedger::set_total_budget(baseline + tight);
             for (unsigned int step = 0; step < 4; ++step) {
-                calculate_all(trees, step, true);
+                calculate_all(workspaces, step, true);
                 REQUIRE(BranchCacheLedger::get_bytes_held() > baseline);
             }
         }
@@ -1151,21 +1304,21 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
         // A budget lowered while the caches are full: each gives back what
         // it holds as it calculates, down to nothing when no entry fits
         {
-            std::vector< std::vector<BranchPartialsCache> > trees(number_of_trees);
+            std::vector<LikelihoodWorkspace> workspaces(number_of_trees);
             BranchCacheLedger::set_total_budget(baseline + LIKELIHOOD_CACHE_BUDGET_BYTES);
-            calculate_all(trees, 0, true);
+            calculate_all(workspaces, 0, true);
             BranchCacheLedger::set_total_budget(baseline + tight);
-            calculate_all(trees, 1, false);
+            calculate_all(workspaces, 1, false);
             REQUIRE(BranchCacheLedger::get_bytes_held() > baseline);
             BranchCacheLedger::set_total_budget(baseline + 1);
-            calculate_all(trees, 2, false);
+            calculate_all(workspaces, 2, false);
             REQUIRE(BranchCacheLedger::get_bytes_held() == baseline);
             BranchCacheLedger::set_total_budget(baseline + tight);
-            calculate_all(trees, 3, true);
+            calculate_all(workspaces, 3, true);
             REQUIRE(BranchCacheLedger::get_bytes_held() > baseline);
         }
 
-        // Destroying the caches gives back their bytes
+        // Destroying the workspaces gives back their bytes and caches
         REQUIRE(BranchCacheLedger::get_bytes_held() == baseline);
         REQUIRE(BranchCacheLedger::get_number_of_caches() == baseline_caches);
     }
@@ -1182,3 +1335,51 @@ TEST_CASE("Testing the branch caches of several trees share one budget",
         REQUIRE(BranchCacheLedger::get_number_of_caches() == baseline_caches);
     }
 }
+
+#ifdef BUILD_WITH_THREADS
+
+TEST_CASE("Testing trees keep no worker threads unless asked to",
+        "[likelihood]") {
+
+    SECTION("Testing a comparison tree starts its workers for one calculation only") {
+        ComparisonPopulationTree comparison("data/hemi129.nex", ' ', true, true);
+        comparison.set_root_height(0.01);
+        comparison.set_all_population_sizes(0.002);
+        const double alone = comparison.compute_log_likelihood(1);
+        REQUIRE(std::isfinite(alone));
+        const double threaded = comparison.compute_log_likelihood(3);
+        REQUIRE(std::fabs(threaded - alone) < 1e-9 * std::fabs(alone));
+        REQUIRE(! comparison.get_likelihood_workspace().pool);
+        REQUIRE(comparison.get_likelihood_workspace().caches.size() == 3);
+
+        // The setting survives copying the tree
+        ComparisonPopulationTree copy(comparison);
+        REQUIRE(! copy.get_likelihood_workspace().keeps_workers());
+
+        comparison.set_keep_likelihood_workers(true);
+        comparison.compute_log_likelihood(3);
+        REQUIRE((comparison.get_likelihood_workspace().pool != nullptr));
+    }
+
+    SECTION("Testing the relative-root comparison tree of ecoevolity keeps none either") {
+        ComparisonRelativeRootPopulationTree comparison("data/hemi129.nex", ' ', true, true);
+        REQUIRE(! comparison.get_likelihood_workspace().keeps_workers());
+        comparison.set_root_height(0.01);
+        comparison.set_all_population_sizes(0.002);
+        REQUIRE(std::isfinite(comparison.compute_log_likelihood(3)));
+        REQUIRE(! comparison.get_likelihood_workspace().pool);
+    }
+
+    SECTION("Testing a tree keeps its workers when asked to") {
+        PopulationTree tree("data/hemi129.nex", ' ', true, true);
+        REQUIRE(! tree.get_likelihood_workspace().keeps_workers());
+        tree.set_keep_likelihood_workers(true);
+        tree.set_root_height(0.01);
+        tree.set_all_population_sizes(0.002);
+        const double log_likelihood = tree.compute_log_likelihood(3);
+        REQUIRE(std::isfinite(log_likelihood));
+        REQUIRE((tree.get_likelihood_workspace().pool != nullptr));
+    }
+}
+
+#endif

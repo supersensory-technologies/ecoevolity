@@ -434,6 +434,51 @@ class PopulationNode: public BaseNode<PopulationNode>{
             return n;
         }
 
+        /**
+         * A private copy of this clade for a likelihood worker: the same
+         * shape, leaf indices, heights and population sizes, but with
+         * parameters of its own (nothing shared with this tree, so changes
+         * here or there cannot affect the other) and no partials. Keep the
+         * copy in step with this clade with copy_clade_values_from().
+         */
+        std::shared_ptr<PopulationNode> get_worker_clade_clone() const {
+            std::shared_ptr<PopulationNode> n = std::make_shared<PopulationNode>(
+                    this->index_,
+                    this->get_height());
+            n->population_size_->set_value(this->get_population_size());
+            for (auto child_iter: this->children_) {
+                n->add_child(child_iter->get_worker_clade_clone());
+            }
+            return n;
+        }
+
+        /**
+         * Make this clade, a copy made by get_worker_clade_clone(), equal
+         * to the clade of `source` again: leaf indices, heights and
+         * population sizes are copied by value. Nodes are matched by
+         * position; a node whose number of children differs from the
+         * source's gets fresh copies of the source's children, every other
+         * node is kept, along with its scratch (the solve factors and
+         * partials, whose reuse is checked against their inputs).
+         */
+        void copy_clade_values_from(const PopulationNode& source) {
+            this->index_ = source.index_;
+            this->height_->set_value(source.get_height());
+            this->population_size_->set_value(source.get_population_size());
+            if (this->children_.size() != source.children_.size()) {
+                while (! this->children_.empty()) {
+                    this->remove_child((unsigned int)(this->children_.size() - 1));
+                }
+                for (auto child_iter: source.children_) {
+                    this->add_child(child_iter->get_worker_clade_clone());
+                }
+                return;
+            }
+            for (unsigned int i = 0; i < this->children_.size(); ++i) {
+                this->children_.at(i)->copy_clade_values_from(*source.children_.at(i));
+            }
+        }
+
         const BiallelicPatternProbabilityMatrix& get_bottom_pattern_probs() const{
             return this->bottom_pattern_probs_;
         }

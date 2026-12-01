@@ -285,6 +285,9 @@ int phycoeval_main(int argc, char * argv[]) {
             false // store_seq_loci_info
             );
 
+    // phycoeval has one tree, so its worker threads stay between likelihoods
+    tree.set_keep_likelihood_workers(true);
+
     GeneralTreeOperatorSchedule<BasePopulationTree> operator_schedule(
             settings.operator_settings, tree.get_leaf_node_count());
 
