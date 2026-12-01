@@ -15,6 +15,7 @@ else()
         "${TEST_DIR}/test_data.cpp"
         "${TEST_DIR}/test_general_tree_settings.cpp"
         "${TEST_DIR}/test_math_util.cpp"
+        "${TEST_DIR}/test_likelihood.cpp"
         "${TEST_DIR}/test_matrix.cpp"
         # "${TEST_DIR}/test_parameter.cpp"
         "${TEST_DIR}/test_path.cpp"
@@ -65,6 +66,15 @@ endif()
 # ONLY when 'make check' target is called
 add_executable(test_ecoevolity EXCLUDE_FROM_ALL ecoevolity_testing.cpp ${ECOEVOLITY_SOURCES} ${ECOEVOLITY_TEST_SOURCES})
 target_link_libraries(test_ecoevolity ${TEST_LIBRARIES_TO_LINK})
+
+# The tests compare the bits of results (of two code paths, or with expected
+# values), so nothing may be fused into a multiply-add in the test binary,
+# whatever the target. As a target option the flag comes after the user's.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
+        CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR
+        CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    target_compile_options(test_ecoevolity PRIVATE -ffp-contract=off)
+endif()
 
 # add_test(NAME run_tests COMMAND test_ecoevolity)
 
