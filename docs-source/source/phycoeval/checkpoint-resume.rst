@@ -25,7 +25,10 @@ analysis (same config file, data, and seed) that was never interrupted.
 
 Checkpointing is off by default.
 If you do not use the options below, |phyco|_ behaves as before.
-Its output is identical to that of previous versions.
+Its output is also the same as that of previous versions' on x86-64 (with the
+default build), and on Linux and macOS when both are built without fused
+multiply-adds; a default arm64 build fuses them, which changes the last bits
+of the numbers and, after some hundreds of generations, the chain.
 
 
 *****************************

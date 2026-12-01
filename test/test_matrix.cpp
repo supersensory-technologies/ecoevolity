@@ -1,6 +1,8 @@
+#include <cstring>
+#include <memory>
+
 #include "catch.hpp"
 #include "ecoevolity/matrix.hpp"
-
 
 TEST_CASE("Testing constructors of BiallelicPatternProbabilityMatrix",
         "[BiallelicPatternProbabilityMatrix]") {
@@ -287,6 +289,40 @@ TEST_CASE("Testing get_pattern_prob_matrix of BiallelicPatternProbabilityMatrix"
 
         REQUIRE(m_copy == expected_copy);
         REQUIRE(m_copy != expected_prob_matrix);
+    }
+}
+
+TEST_CASE("Testing expQTtx with a shared solve cache matches without",
+        "[MatrixExponentiator]") {
+
+    SECTION("Testing reuse and every input change, bit for bit") {
+        const MatrixExponentiator exponentiator;
+        QMatrixSolveCache cache;
+
+        // allele count, u, v, population size, time; repeats exercise reuse,
+        // alternating counts exercise extending the factors (missing data),
+        // and u or v of 0, or a count over the memory budget (72), takes the
+        // uncached solve
+        const unsigned int ns[] =   {5,    5,    5,    5,    5,    3,    7,    3,    5,    8,    5,    5,    80,   5};
+        const double us[] =         {1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  0.8,  2.0,  0.0,  1.0,  1.0};
+        const double vs[] =         {1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.0,  1.4,  0.0,  1.0,  1.0,  1.0};
+        const double sizes[] =      {0.01, 0.01, 0.01, 0.02, 0.02, 0.02, 0.02, 0.02, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01};
+        const double times[] =      {0.1,  0.1,  0.3,  0.3,  0.3,  0.3,  0.3,  0.3,  0.1,  0.2,  0.1,  0.1,  0.1,  0.1};
+
+        for (unsigned int i = 0; i < 14; ++i) {
+            const unsigned int n = ns[i];
+            std::vector<double> probs;
+            for (unsigned int j = 0; j < (((n + 1) * (n + 2)) / 2) - 1; ++j) {
+                probs.push_back((double)((j * 7 + i) % 11) / 11.0);
+            }
+            const BiallelicPatternProbabilityMatrix x(n, probs);
+            const std::vector<double> expected = exponentiator.expQTtx(
+                    n, us[i], vs[i], sizes[i], times[i], x).get_pattern_prob_matrix();
+            const std::vector<double> got = exponentiator.expQTtx(
+                    n, us[i], vs[i], sizes[i], times[i], x, cache).get_pattern_prob_matrix();
+            REQUIRE(got.size() == expected.size());
+            REQUIRE(std::memcmp(got.data(), expected.data(), got.size() * sizeof(double)) == 0);
+        }
     }
 }
 

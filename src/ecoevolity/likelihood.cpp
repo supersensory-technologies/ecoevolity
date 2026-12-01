@@ -51,9 +51,12 @@ std::string get_arithmetic_fingerprint() {
     for (unsigned int i = 0; i < bottom_values.size(); ++i) {
         bottom_values.at(i) = 1.0 / (i + 5.0);
     }
+    // The solve factors are shared through a cache, as the likelihood does it
+    QMatrixSolveCache solve_cache;
     const BiallelicPatternProbabilityMatrix top = matrix_exponentiator.expQTtx(
             4, 0.8, 1.4, 2 * 2.0 * 0.01 * 1.0, 0.05 * 1.0,
-            BiallelicPatternProbabilityMatrix(4, bottom_values));
+            BiallelicPatternProbabilityMatrix(4, bottom_values),
+            solve_cache);
     for (double x : top.get_pattern_prob_matrix()) {
         add(x);
     }
@@ -190,7 +193,8 @@ void compute_top_of_branch_partials(
             v,
             theta,
             length,
-            node.get_bottom_pattern_probs());
+            node.get_bottom_pattern_probs(),
+            node.get_solve_cache());
     // Get average probs after outer for loop finishes, and copy
     // the final average probs to the top patterns
     node.copy_top_pattern_probs(m);
