@@ -333,7 +333,7 @@ void get_top_of_branch_partials_for_patterns(
                 solve_cache,
                 outputs);
         for (unsigned int i = 0; i < group.second.size(); ++i) {
-            top_partials.at(group.second.at(i)).copy(outputs.at(i));
+            top_partials.at(group.second.at(i)) = std::move(outputs.at(i));
         }
     }
 }
@@ -854,7 +854,9 @@ BiallelicPatternProbabilityMatrix merge_child_partials(
     std::vector<double> merged_pattern_probs = child_top_partials.at(indices_of_children_with_alleles.at(0))->get_pattern_prob_matrix();
 
     for (unsigned int i = 1; i < number_of_children_with_alleles; ++i) {
-        std::vector<double> pattern_probs_child1 = merged_pattern_probs;
+        // merge_top_of_branch_partials() scales its inputs in place and then
+        // refills merged_pattern_probs, so the running result is handed over
+        std::vector<double> pattern_probs_child1 = std::move(merged_pattern_probs);
         unsigned int allele_count_child1 = merged_allele_count;
         unsigned int allele_count_child2 = child_top_partials.at(indices_of_children_with_alleles.at(i))->get_allele_count();
         std::vector<double> pattern_probs_child2 = child_top_partials.at(
@@ -867,7 +869,7 @@ BiallelicPatternProbabilityMatrix merge_child_partials(
                 merged_allele_count,
                 merged_pattern_probs);
     }
-    BiallelicPatternProbabilityMatrix m(merged_allele_count, merged_pattern_probs);
+    BiallelicPatternProbabilityMatrix m(merged_allele_count, std::move(merged_pattern_probs));
     return m;
 }
 
@@ -1564,17 +1566,17 @@ double get_log_likelihood_for_pattern_range_by_node_unguarded(
                 for (unsigned int p = 0; p < number_of_patterns; ++p) {
                     const unsigned int pattern_idx = tile_start + p;
                     if (node.is_leaf()) {
-                        node_bottom_partials.at(p).copy(get_leaf_partials(
+                        node_bottom_partials.at(p) = get_leaf_partials(
                                 red_allele_count_matrix.at(pattern_idx).at(node.get_index()),
                                 allele_count_matrix.at(pattern_idx).at(node.get_index()),
-                                markers_are_dominant));
+                                markers_are_dominant);
                     }
                     else {
                         child_top_partials.clear();
                         for (unsigned int child : children) {
                             child_top_partials.push_back(&top_partials.at(child)->at(p));
                         }
-                        node_bottom_partials.at(p).copy(merge_child_partials(child_top_partials));
+                        node_bottom_partials.at(p) = merge_child_partials(child_top_partials);
                     }
                 }
                 if (is_root) {
