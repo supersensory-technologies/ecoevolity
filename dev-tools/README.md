@@ -103,3 +103,97 @@ ignores `SIGINT`),
 takes a few minutes, and exits with a non-zero status if any check
 fails. The same behavior is also covered by `test_checkpoint.cpp` in the unit
 test suite.
+
+# Checking a commit
+
+Each commit of this series is meant to change what it says and
+nothing else, so that a bug found later can be traced to one commit.
+`check-commit.sh` is the check every commit passes:
+
+    dev-tools/check-commit.sh [-s] [-n] [COMMIT]
+
+It exports the tree of `COMMIT` (default `HEAD`) with `git archive`, and from
+a clean build of exactly that tree:
+
+1.  builds and runs the whole unit test suite (Debug, with threads);
+2.  builds phycoeval (Release, with threads) for the commit and for its parent,
+    and runs `compare-logs.sh` on the two (above);
+3.  if the commit has `dev-tools/test-checkpoint-resume.sh`, runs it (above).
+
+Builds and results are kept per source tree in `$CHECK_DIR` (default
+`/tmp/ecoevolity-check`), so a tree that has passed a step is not checked for
+it again. Use `-s` to skip the unit test suite and `-n` to skip the comparison
+with the parent (for a commit that is meant to change the logs). To check
+a whole series, from a copy of the script outside the tree if the series
+starts before the script does:
+
+    git rebase -x 'dev-tools/check-commit.sh' v1.1.2
+
+Every build the check makes is configured with `CXX="$CXX -ffp-contract=off"`
+(`CXX` defaults to `c++`); see "Comparing the logs of two phycoeval builds"
+above for why.
+
+Linux builds with the strict compiler flags the `CMakeLists.txt` uses when
+NCL and yaml-cpp are not bundled (`-Werror -Wstrict-overflow=2 -Wcast-qual`
+and the rest) need those libraries installed, and the options
+`-DFORCE_BUNDLED_NCL=OFF -DFORCE_BUNDLED_YAML_CPP=OFF`.
+
+# Benchmark data and profiling
+
+`bench/make-benchmark.sh` simulates a synthetic data set of a chosen size
+(populations, characters, gene copies, with missing data) with simphycoeval,
+from a seed, and writes a phycoeval config for it. It is how the benchmarks
+of the "Speed, Memory and Reproducibility" page of the phycoeval
+documentation were made, so that they can be repeated on other data and
+machines. The data in `../test/data/species-8-genomes-6-chars-450-missing-simulated.yml`
+was made by it.
+
+`profile/profile-phycoeval.sh COMMIT DATA_DIR CONFIG OUT_DIR` builds one
+commit of this repository in a container with the release recipe and profiles a
+short run of phycoeval with Linux `perf`; see the script for what it writes.
+It needs Docker on a Linux x86-64 host.
+
+# Finding arguments for the arithmetic fingerprint
+
+`find-libm-pins.c` finds arguments of `log`, `exp` and `pow` for which the C
+library's results depend on the CPU (glibc takes an FMA or a baseline version
+at run time), as pinned in `get_arithmetic_fingerprint()` in
+`../src/ecoevolity/likelihood.cpp`. The comment at the top of the file says how
+to dump the results of a fixed scan with and without the CPU's features
+(`GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,-AVX512F`), once per C library
+version, and pick hits that differ in all of them, spread over the scan.
+
+# GPU benchmark of the matrix exponential
+
+`gpu-bench/` holds a CUDA program that does phycoeval's per-branch matrix
+exponential (12 structured complex solves per pattern and the sum of their
+results) in FP64 on an NVIDIA GPU and compares it with ecoevolity's own CPU
+code; `gpu-bench/run.sh` builds and runs it (it needs `nvcc` and a GPU, and
+CMake never builds it). It was written to find out whether moving that step
+to a GPU would speed up a likelihood calculation. The results, on a consumer
+GPU (CUDA 13.4) against one core of a 16-core x86-64 CPU, for 45
+allele counts up to 45 and about 480 site patterns:
+
+-   The GPU result is bit-identical to the CPU's when built with
+    `--fmad=false`, which the script does; with fused multiply-adds the
+    absolute error is below 4.4e-15.
+-   One matrix exponential at 45 alleles (1080 states) for all patterns: CPU
+    one thread 102 ms; GPU 3.0 ms in the kernels, 3.4 ms with both copies. A
+    launch with a synchronisation costs 4.7 microseconds.
+-   For this step over all 88 branches of a tree with 45 leaves: a balanced
+    tree takes 132 ms on one CPU thread (16.5 ms ideal on 8) against 5.6 ms on
+    the GPU with a copy per branch (3.9 ms for the kernels alone); a
+    caterpillar tree 1535 ms (192 ms on 8) against 51 ms (44 ms).
+
+That is about 3 to 4 times faster than eight CPU threads at best, while using
+5,724 GPU threads (12 poles times the patterns), a small fraction of the card.
+The CPU figures were measured with the code before the solves were shared
+between patterns and the conjugate poles were taken from their partners (this
+series solves six poles, not twelve), which has since made the CPU side
+faster.
+
+It was not pursued. The matrix exponential is one part of a likelihood: the
+merge of children's partials and the sum over patterns would have to move to
+the GPU too, or the partials be copied across for every branch, and the gain
+that was left once the CPU code had been made faster did not justify a CUDA
+dependency in a program users build from source.
