@@ -1,7 +1,10 @@
 #include "catch.hpp"
 #include "ecoevolity/likelihood.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
+#include <numeric>
 
 namespace {
 
@@ -189,6 +192,255 @@ TEST_CASE("Testing the likelihood with cached branch partials matches without",
                     else {
                         REQUIRE(cache.get_number_of_entries() > 0);
                     }
+                }
+            }
+        }
+    }
+}
+
+namespace {
+
+bool same_rows(
+        const std::vector< std::vector<double> > & got,
+        const std::vector< std::vector<double> > & expected,
+        const unsigned int N) {
+    if ((got.size() < N + 1) || (expected.size() != N + 1)) {
+        return false;
+    }
+    for (unsigned int n = 1; n <= N; ++n) {
+        if (got.at(n).size() != expected.at(n).size()) {
+            return false;
+        }
+        for (unsigned int r = 0; r < got.at(n).size(); ++r) {
+            if (! same_bits(got.at(n).at(r), expected.at(n).at(r))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+struct RootParameters {
+    double population_size;
+    double u;
+    double v;
+    double mutation_rate;
+    double ploidy;
+};
+
+const RootParameters root_parameters[] = {
+    {0.01, 1.0, 1.0, 1.0, 2.0},
+    {0.0003, 0.8, 1.4, 1.0, 2.0},
+    {0.5, 1.0, 1.0, 2.5, 1.0},
+    {0.02, 1.3, 0.7, 0.9, 2.0},
+};
+
+// Reproducible values in [lo, hi) from a counter
+double pseudo_random(unsigned int & state, const double lo, const double hi) {
+    state = state * 1664525u + 1013904223u;
+    return lo + (hi - lo) * ((state >> 8) / 16777216.0);
+}
+
+// The previous constant-pattern correction: the root's conditionals computed
+// afresh for every pattern
+double reference_constant_correction(
+        PopulationNode& root,
+        const std::vector< std::vector<unsigned int> > & unique_allele_counts,
+        const std::vector<unsigned int> & weights,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        const bool dominant,
+        const bool constrained) {
+    double lnl_correction = 0.0;
+    for (unsigned int i = 0; i < weights.size(); ++i) {
+        std::vector<unsigned int> red_allele_counts(unique_allele_counts.at(i).size(), 0);
+        double all_green = compute_pattern_likelihood(root, red_allele_counts,
+                unique_allele_counts.at(i), u, v, mutation_rate, ploidy, dominant);
+        double all_red = all_green;
+        if (! constrained) {
+            all_red = compute_pattern_likelihood(root, unique_allele_counts.at(i),
+                    unique_allele_counts.at(i), u, v, mutation_rate, ploidy, dominant);
+        }
+        double variable = 1.0 - all_green - all_red;
+        if (variable <= 0.0) {
+            return -std::numeric_limits<double>::infinity();
+        }
+        lnl_correction += (weights.at(i) * std::log(variable));
+    }
+    return lnl_correction;
+}
+
+} // namespace
+
+TEST_CASE("Testing the root conditionals shared by patterns match computing them per pattern",
+        "[likelihood]") {
+
+    SECTION("Testing rows for allele counts 1 to 80 asked for in any order") {
+        std::vector<unsigned int> ascending;
+        std::vector<unsigned int> descending;
+        for (unsigned int n = 1; n <= 80; ++n) {
+            ascending.push_back(n);
+            descending.push_back(81 - n);
+        }
+        // Growing, shrinking, repeated and tied counts
+        const std::vector<unsigned int> mixed = {
+            5, 80, 3, 40, 80, 1, 41, 2, 2, 17, 18, 79, 6, 64, 72, 73, 7, 80, 12};
+        const std::vector< std::vector<unsigned int> > orders = {ascending, descending, mixed};
+        for (const RootParameters & p : root_parameters) {
+            std::vector< std::vector< std::vector<double> > > expected(81);
+            for (unsigned int n = 1; n <= 80; ++n) {
+                expected.at(n) = compute_root_probabilities(
+                        n, p.population_size, p.u, p.v, p.mutation_rate, p.ploidy);
+            }
+            for (const std::vector<unsigned int> & order : orders) {
+                RootConditionals conditionals(
+                        p.population_size, p.u, p.v, p.mutation_rate, p.ploidy);
+                unsigned int largest = 0;
+                for (unsigned int n : order) {
+                    const std::vector< std::vector<double> > & got = conditionals.get(n);
+                    largest = std::max(largest, n);
+                    REQUIRE(conditionals.get_allele_count() == largest);
+                    // Rows 1..n are bitwise those of the direct computation
+                    // for n, and the table is the direct one for the largest
+                    // count so far
+                    REQUIRE(same_rows(got, expected.at(n), n));
+                    REQUIRE(same_rows(got, expected.at(largest), largest));
+                }
+            }
+        }
+    }
+
+    SECTION("Testing the root likelihood, with the clamps and NaN handling") {
+        for (const RootParameters & p : root_parameters) {
+            RootConditionals conditionals(
+                    p.population_size, p.u, p.v, p.mutation_rate, p.ploidy);
+            unsigned int state = 12345;
+            const unsigned int counts[] = {
+                30, 2, 1, 80, 17, 64, 3, 80, 5, 72, 9, 1, 44, 45, 8, 80, 23, 11};
+            unsigned int kind = 0;
+            for (unsigned int N : counts) {
+                for (unsigned int k = 0; k < 6; ++k, ++kind) {
+                    std::vector<double> probs(((N + 1) * (N + 2)) / 2 - 1);
+                    for (double & x : probs) {
+                        x = pseudo_random(state, 0.0, 1.0);
+                    }
+                    if (k == 1) {
+                        // a negative sum
+                        for (double & x : probs) {
+                            x = -x;
+                        }
+                    }
+                    else if (k == 2) {
+                        probs.at(probs.size() / 2) = std::numeric_limits<double>::quiet_NaN();
+                    }
+                    else if (k == 3) {
+                        // underflow: tiny values
+                        for (double & x : probs) {
+                            x *= 1e-300;
+                        }
+                    }
+                    else if (k == 4) {
+                        probs.assign(probs.size(), 0.0);
+                    }
+                    else if (k == 5) {
+                        // a mix of signs, as numerical error leaves
+                        for (unsigned int i = 0; i < probs.size(); i += 3) {
+                            probs.at(i) = -probs.at(i);
+                        }
+                    }
+                    BiallelicPatternProbabilityMatrix m(N, probs);
+                    const double expected = compute_root_likelihood(m,
+                            p.population_size, p.u, p.v, p.mutation_rate, p.ploidy);
+                    const double got = compute_root_likelihood(m, conditionals);
+                    REQUIRE(same_bits(got, expected));
+                    if (k == 1 || k == 2) {
+                        REQUIRE(got == 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    SECTION("Testing the root of a one-allele pattern and an empty root") {
+        RootConditionals conditionals(0.01, 1.0, 1.0, 1.0, 2.0);
+        // The direct computation has no rows for an empty root; so does this
+        // (with or without a table already held)
+        REQUIRE_THROWS(compute_root_probabilities(0, 0.01, 1.0, 1.0, 1.0, 2.0));
+        REQUIRE_THROWS(conditionals.get(0));
+        conditionals.get(10);
+        REQUIRE_THROWS(conditionals.get(0));
+        REQUIRE(same_rows(conditionals.get(1),
+                compute_root_probabilities(1, 0.01, 1.0, 1.0, 1.0, 2.0), 1));
+    }
+
+    SECTION("Testing node by node over tiles of growing, shrinking and mixed allele counts") {
+        std::vector< std::vector<unsigned int> > allele_counts = {
+            {5, 4, 6, 3}, {20, 15, 18, 12}, {2, 1, 1, 1}, {0, 10, 25, 7},
+            {30, 0, 30, 10}, {8, 8, 8, 8}, {1, 0, 0, 1}, {0, 0, 40, 0}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2, 4, 1};
+        // Ascending, descending and as given
+        std::vector< std::vector< std::vector<unsigned int> > > data_sets;
+        data_sets.push_back(allele_counts);
+        std::sort(allele_counts.begin(), allele_counts.end(),
+                [](const std::vector<unsigned int> & a, const std::vector<unsigned int> & b) {
+                    return std::accumulate(a.begin(), a.end(), 0u) < std::accumulate(b.begin(), b.end(), 0u);
+                });
+        data_sets.push_back(allele_counts);
+        std::reverse(allele_counts.begin(), allele_counts.end());
+        data_sets.push_back(allele_counts);
+        // One pattern per tile, a few per tile, and all in one tile
+        const std::size_t tile_budgets[] = {1, 3 * 1891 * sizeof(double), LIKELIHOOD_TILE_BUDGET_BYTES};
+
+        for (const std::vector< std::vector<unsigned int> > & counts : data_sets) {
+            std::vector< std::vector<unsigned int> > red_counts;
+            for (unsigned int i = 0; i < counts.size(); ++i) {
+                std::vector<unsigned int> red;
+                for (unsigned int c : counts.at(i)) {
+                    red.push_back((c * (i % 3 + 1)) / 4);
+                }
+                red_counts.push_back(red);
+            }
+            for (unsigned int dominant = 0; dominant < 2; ++dominant) {
+                for (std::size_t tile_budget : tile_budgets) {
+                    std::shared_ptr<PopulationNode> by_pattern = build_tree();
+                    std::shared_ptr<PopulationNode> by_node = build_tree();
+                    const double expected = get_log_likelihood_for_pattern_range(
+                            *by_pattern, red_counts, counts, weights,
+                            0, counts.size(), 1.0, 1.0, 1.0, 2.0, dominant == 1);
+                    const double got = get_log_likelihood_for_pattern_range_by_node(
+                            *by_node, red_counts, counts, weights,
+                            0, counts.size(), 1.0, 1.0, 1.0, 2.0, dominant == 1,
+                            tile_budget);
+                    REQUIRE(same_bits(got, expected));
+                    require_same_partials(*by_node, *by_pattern);
+                }
+            }
+        }
+    }
+
+    SECTION("Testing the constant-pattern correction") {
+        const std::vector< std::vector<unsigned int> > unique_allele_counts = {
+            {5, 4, 6, 3}, {20, 15, 18, 12}, {2, 1, 1, 1}, {0, 10, 25, 7},
+            {30, 0, 30, 10}, {1, 0, 0, 1}};
+        const std::vector<unsigned int> weights = {3, 1, 2, 1, 5, 2};
+        const double us[] = {1.0, 0.8};
+        const double vs[] = {1.0, 1.4};
+        for (unsigned int rate = 0; rate < 2; ++rate) {
+            for (unsigned int dominant = 0; dominant < 2; ++dominant) {
+                for (unsigned int constrained = 0; constrained < 2; ++constrained) {
+                    std::shared_ptr<PopulationNode> expected_root = build_tree();
+                    std::shared_ptr<PopulationNode> got_root = build_tree();
+                    const double expected = reference_constant_correction(
+                            *expected_root, unique_allele_counts, weights,
+                            us[rate], vs[rate], 1.0, 2.0, dominant == 1, constrained == 1);
+                    double got = 0.0;
+                    compute_constant_pattern_log_likelihood_correction(
+                            *got_root, unique_allele_counts, weights,
+                            us[rate], vs[rate], 1.0, 2.0, dominant == 1, constrained == 1, got);
+                    REQUIRE(same_bits(got, expected));
+                    require_same_partials(*got_root, *expected_root);
                 }
             }
         }

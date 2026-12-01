@@ -128,6 +128,53 @@ std::vector< std::vector<double> > compute_root_probabilities(
         const double ploidy
         );
 
+/**
+ * The root's conditional probabilities, computed once and shared by every
+ * pattern of a likelihood calculation. They depend on the root population
+ * size, u, v, the mutation rate and the ploidy, and on the root's allele count
+ * N only through how many rows are kept: the vector behind row n is the same
+ * for every N >= n, so the table for the largest N asked for so far serves
+ * every smaller one, bit for bit. Not thread safe: one per worker.
+ */
+class RootConditionals {
+    public:
+        RootConditionals(
+                const double population_size,
+                const double u,
+                const double v,
+                const double mutation_rate,
+                const double ploidy) :
+            population_size_(population_size),
+            u_(u),
+            v_(v),
+            mutation_rate_(mutation_rate),
+            ploidy_(ploidy),
+            held_(false),
+            allele_count_(0) { }
+
+        /**
+         * Rows 1..N hold exactly what compute_root_probabilities() returns
+         * for N, and a table for a larger count may be returned. Recomputed
+         * only when N exceeds the allele count held (or is zero, so the
+         * behaviour for a root without alleles is that of the direct call).
+         */
+        const std::vector< std::vector<double> > & get(const unsigned int N);
+
+        unsigned int get_allele_count() const {
+            return this->allele_count_;
+        }
+
+    private:
+        double population_size_;
+        double u_;
+        double v_;
+        double mutation_rate_;
+        double ploidy_;
+        bool held_;
+        unsigned int allele_count_;
+        std::vector< std::vector<double> > conditionals_;
+};
+
 double compute_root_likelihood(
         const BiallelicPatternProbabilityMatrix& root_bottom_partials,
         const double root_population_size,
@@ -145,6 +192,15 @@ double compute_root_likelihood(
         const double ploidy
         );
 
+/**
+ * compute_root_likelihood() taking the conditionals from `root_conditionals`,
+ * whose parameters are those the root's likelihood is computed under.
+ */
+double compute_root_likelihood(
+        const BiallelicPatternProbabilityMatrix& root_bottom_partials,
+        RootConditionals& root_conditionals
+        );
+
 double compute_pattern_likelihood(
         PopulationNode& root,
         const std::vector<unsigned int>& red_allele_counts,
@@ -154,6 +210,21 @@ double compute_pattern_likelihood(
         const double mutation_rate,
         const double ploidy,
         const bool markers_are_dominant
+        );
+
+/**
+ * compute_pattern_likelihood() taking the root's conditionals from `root_conditionals`.
+ */
+double compute_pattern_likelihood(
+        PopulationNode& root,
+        const std::vector<unsigned int>& red_allele_counts,
+        const std::vector<unsigned int>& allele_counts,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        const bool markers_are_dominant,
+        RootConditionals& root_conditionals
         );
 
 void compute_constant_pattern_log_likelihood_correction(
