@@ -1,8 +1,11 @@
+include(StrictX86Kernels)
+
 include_directories("${YAML_CPP_INCLUDE_DIR}" "${EXTERNAL_PROJECT_DIR}")
 
 set(ECOEVOLITY_SOURCES
     error.cpp
     matrix.cpp
+    solve_kernels.cpp
     likelihood.cpp
     tree.cpp
     operator_schedule.cpp
@@ -20,10 +23,23 @@ set(ECOEVOLITY_SOURCES
     sumcoevolity.cpp
     data.cpp)
 
+# The sources with vector kernels. On x86 and x86-64 they are compiled
+# without fused multiply-adds (see StrictX86Kernels.cmake), which needs them as
+# sources of their own: everything else is one file that includes the rest.
+set(ECOEVOLITY_KERNEL_SOURCES solve_kernels.cpp)
+ecoevolity_targets_x86(ECOEVOLITY_TARGETS_X86)
+set(ECOEVOLITY_UNITY_SOURCES ${ECOEVOLITY_SOURCES})
+set(ECOEVOLITY_SEPARATE_SOURCES)
+if (ECOEVOLITY_TARGETS_X86)
+    list(REMOVE_ITEM ECOEVOLITY_UNITY_SOURCES ${ECOEVOLITY_KERNEL_SOURCES})
+    set(ECOEVOLITY_SEPARATE_SOURCES ${ECOEVOLITY_KERNEL_SOURCES})
+    ecoevolity_compile_x86_kernels_unfused(${ECOEVOLITY_KERNEL_SOURCES})
+endif()
+
 set(ECOEVOLITY_LIBRARY libecoevolity)
 set(ECOEVOLITY_INCLUDE_DIR "${ECOEVOLITY_SOURCE_DIR}")
-CREATE_FINAL_FILE ("${CMAKE_CURRENT_BINARY_DIR}/libecoevolity.cpp" "${ECOEVOLITY_SOURCES}")
-add_library(libecoevolity STATIC "${CMAKE_CURRENT_BINARY_DIR}/libecoevolity.cpp")
+CREATE_FINAL_FILE ("${CMAKE_CURRENT_BINARY_DIR}/libecoevolity.cpp" "${ECOEVOLITY_UNITY_SOURCES}")
+add_library(libecoevolity STATIC "${CMAKE_CURRENT_BINARY_DIR}/libecoevolity.cpp" ${ECOEVOLITY_SEPARATE_SOURCES})
 target_include_directories(libecoevolity PUBLIC "${ECOEVOLITY_SOURCE_DIR}")
 
 

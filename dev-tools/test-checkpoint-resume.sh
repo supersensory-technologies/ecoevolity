@@ -27,7 +27,15 @@
 #   H. on Linux x86-64, a checkpoint written with glibc's FMA versions of
 #      log, exp and pow is refused by a run that takes the baseline versions
 #      and the reverse (GLIBC_TUNABLES hides the CPU's FMA and AVX features),
-#      if they change the logs of an uninterrupted run.
+#      if they change the logs of an uninterrupted run,
+#   I. a checkpoint of each vector kernel the build has (ECOEVOLITY_KERNEL=
+#      scalar, generic, avx2 or avx512) is resumed by the same kernel into the
+#      logs of an uninterrupted run with it, and by any other kernel into
+#      either those logs or a refusal that names the arithmetic of the build.
+#      Kernels that agree to the bit (on x86-64, and anywhere built without
+#      fused multiply-adds) resume each other's checkpoints; in a build that
+#      fuses, such as a default build on arm64, kernels whose arithmetic
+#      differs refuse.
 #
 # It also checks the exit statuses, that a mismatched config is refused, and
 # that a SIGINT the run was started ignoring stays ignored.
@@ -592,11 +600,112 @@ run_libm () {
     done
 }
 
+# I. Each vector kernel (ECOEVOLITY_KERNEL; see src/ecoevolity/kernel_dispatch.hpp)
+# of this build, killed after a checkpoint, is resumed by the same kernel into
+# the logs of an uninterrupted run with that kernel; and by each other kernel
+# into either those same logs or a refusal that names the arithmetic of the
+# build (the fingerprint of the checkpoint is not that of the other kernel).
+# Kernels that agree to the bit (on x86-64, and in any build without fused
+# multiply-adds) resume each other; in a build that fuses, such as a default
+# build on arm64, kernels whose arithmetic differs must refuse. A kernel this
+# build or CPU does not run is skipped.
+run_kernels () {
+    local label="kernels"
+    local config_name="config-many-patterns.yml"
+    local data_name="species-8-genomes-6-chars-450-missing-simulated.yml"
+    local stem="config-many-patterns"
+    local available=()
+    local kernel other pid status
+    echo ""
+    echo "################ every kernel: ${config_name}, 4 threads ################"
+    for kernel in scalar generic avx2 avx512
+    do
+        if ECOEVOLITY_KERNEL=${kernel} "${phycoeval}" --dry-run --seed ${seed} "${data_dir}/${config_name}" > /dev/null 2>&1
+        then
+            available+=("${kernel}")
+        else
+            echo "SKIPPED: the ${kernel} kernel is not available here"
+        fi
+    done
+    for kernel in "${available[@]}"
+    do
+        new_run_dir "${label}-${kernel}-whole"
+        cd "${work_dir}/${label}-${kernel}-whole"
+        ECOEVOLITY_KERNEL=${kernel} "${phycoeval}" --nthreads 4 --seed ${seed} ${config_name} > stdout.txt 2>&1
+        cd "${work_dir}"
+        if cmp -s "${label}-${available[0]}-whole/${stem}-state-run-1.log" "${label}-${kernel}-whole/${stem}-state-run-1.log"
+        then
+            echo "    the ${kernel} kernel gives the ${available[0]} kernel's logs"
+        else
+            echo "    the ${kernel} kernel gives other logs than the ${available[0]} kernel"
+        fi
+        new_run_dir "${label}-${kernel}"
+        cd "${work_dir}/${label}-${kernel}"
+        ECOEVOLITY_KERNEL=${kernel} "${phycoeval}" --nthreads 4 --seed ${seed} --checkpoint-every=10 ${config_name} > stdout1.txt 2>&1 &
+        pid=$!
+        if ! wait_for_line "${stem}-state-run-1.log" "^230	" $pid
+        then
+            kill -9 $pid
+            fail "${kernel}: run did not reach generation 230"
+        fi
+        kill -KILL $pid
+        wait_for_exit $pid
+        cd "${work_dir}"
+        # Copies of the killed run, to be resumed by the other kernels
+        for other in "${available[@]}"
+        do
+            if [ "${other}" != "${kernel}" ]
+            then
+                cp -R "${label}-${kernel}" "${label}-${kernel}-under-${other}"
+            fi
+        done
+        cd "${work_dir}/${label}-${kernel}"
+        ECOEVOLITY_KERNEL=${kernel} "${phycoeval}" --nthreads 4 --resume=${stem}-checkpoint-run-1.txt ${config_name} > stdout2.txt 2>&1
+        if [ $? -eq 0 ]
+        then
+            pass "${kernel}: killed run finished after being resumed"
+        else
+            fail "${kernel}: resume failed"
+        fi
+        cd "${work_dir}"
+        compare_logs "${kernel}: kill and resume gives the logs of the uninterrupted run with that kernel" "${label}-${kernel}-whole" "${label}-${kernel}"
+    done
+    for kernel in "${available[@]}"
+    do
+        for other in "${available[@]}"
+        do
+            if [ "${other}" = "${kernel}" ]
+            then
+                continue
+            fi
+            cd "${work_dir}/${label}-${kernel}-under-${other}"
+            ECOEVOLITY_KERNEL=${other} "${phycoeval}" --nthreads 4 --resume=${stem}-checkpoint-run-1.txt ${config_name} > stdout2.txt 2>&1
+            status=$?
+            cd "${work_dir}"
+            if [ ${status} -eq 0 ]
+            then
+                compare_logs "${kernel} checkpoint resumed by the ${other} kernel: the logs of the uninterrupted ${kernel} run" "${label}-${kernel}-whole" "${label}-${kernel}-under-${other}"
+            elif [ "$(uname -m)" = "x86_64" ]
+            then
+                # The kernels of an x86-64 build never fuse, so a refusal here
+                # is a fingerprint that depends on the kernel for no reason
+                fail "${kernel} checkpoint resumed by the ${other} kernel: refused, but the kernels of an x86-64 build give the same bits (status ${status})"
+            elif grep -q "arithmetic of the build" "${label}-${kernel}-under-${other}/stdout2.txt"
+            then
+                pass "${kernel} checkpoint resumed by the ${other} kernel: refused, with the arithmetic of the build named"
+            else
+                fail "${kernel} checkpoint resumed by the ${other} kernel: neither resumed nor refused for its arithmetic (status ${status})"
+            fi
+        done
+    done
+}
+
 for case_spec in "${CASES[@]}"
 do
     run_case "${case_spec}"
 done
 run_libm
+run_kernels
 
 echo ""
 if [ $failures -eq 0 ]

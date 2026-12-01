@@ -175,16 +175,26 @@ without resuming.
     wrote it: a hash of the bits of a fixed set of calculations (a merge of
     branch partials, a matrix exponential, and the C library's ``log``,
     ``exp`` and ``pow``), made when |phyco|_ starts, with the code the likelihood uses.
-    The probes can detect effects of the compiler, target and C library.
+    The probes can detect effects of the compiler, target, selected kernel
+    and C library.
     A checkpoint is refused, with the differences listed, if the fingerprint,
     the version of |phyco|_, the C++ standard library, the number of threads or
     anything about the analysis is different; there are no warnings and no
     exceptions.
-    A build made with a different compiler or ``-march``, or with and without
-    fused multiply-adds (a default arm64 build and one made with
-    ``-ffp-contract=off``), is refused when its arithmetic differs in the
-    probes. Matching probes do not prove identical arithmetic on every input;
-    use the same build and execution environment when resuming.
+    The fingerprint checks only the arithmetic it probes, not every possible
+    input: matching probes are not proof that two builds or CPUs have identical
+    arithmetic. In particular, a C library can select different implementations
+    on different CPUs (glibc selects FMA or non-FMA variants of ``log``, ``exp``
+    and ``pow``). Probes cover those functions too, but use the same build and
+    execution environment to resume, rather than treating the probes as a
+    guarantee about an untested move between machines.
+    On x86-64 the program's vector kernels are compiled without fused
+    multiply-adds. Changing ``ECOEVOLITY_KERNEL`` therefore
+    preserves their arithmetic; this does not make the C library CPU-independent.
+    In a default arm64 build the compiler may fuse the scalar and vector paths
+    differently, so their last bits can differ. A checkpoint is refused when
+    the selected kernel, compiler, ``-march`` or C library changes any probe's
+    result, including when fused and unfused builds give different probes.
     Do not edit or move the log files, and do not change the config file,
     between stopping and resuming.
     The checkpoint stores the paths of the log files as they were given

@@ -719,6 +719,22 @@ TEST_CASE("Testing a checkpoint is refused for a different build", "[checkpoint]
         REQUIRE(first.find_first_not_of("0123456789abcdef") == std::string::npos);
         REQUIRE(get_arithmetic_fingerprint() == first);
     }
+
+    SECTION("Testing every kernel that this build and CPU run gives one fingerprint") {
+        // The test binary is compiled without fused multiply-adds, so
+        // kernels that do the same operations give the same bits, as on every
+        // x86-64 build. If one kernel gave another fingerprint, a checkpoint
+        // could not be resumed by another kernel for no reason.
+        const std::vector<kernel_dispatch::Kernel> kernels = kernel_dispatch::available_kernels();
+        REQUIRE(! kernels.empty());
+        const std::string expected = get_arithmetic_fingerprint(kernels.front());
+        for (const kernel_dispatch::Kernel & kernel : kernels) {
+            INFO("kernel " << kernel.name());
+            REQUIRE(get_arithmetic_fingerprint(kernel) == expected);
+        }
+        // and the automatic kernel is one of them
+        REQUIRE(get_arithmetic_fingerprint() == expected);
+    }
 }
 
 TEST_CASE("Testing a checkpoint is only written for logs that were written", "[checkpoint]") {

@@ -69,6 +69,23 @@ void compute_top_of_branch_partials(
         const double ploidy
         );
 
+/**
+ * get_top_of_branch_partials() for every pattern's bottom partials on one
+ * branch, with identical results, solving patterns with the same allele
+ * count together (MatrixExponentiator::expQTtx_patterns()).
+ */
+void get_top_of_branch_partials_for_patterns(
+        const std::vector<BiallelicPatternProbabilityMatrix>& bottom_partials,
+        const double population_size,
+        const double branch_length,
+        const double u,
+        const double v,
+        const double mutation_rate,
+        const double ploidy,
+        QMatrixSolveCache& solve_cache,
+        std::vector<BiallelicPatternProbabilityMatrix>& top_partials
+        );
+
 void merge_top_of_branch_partials(
         const unsigned int allele_count_child1,
         const unsigned int allele_count_child2,
@@ -77,11 +94,13 @@ void merge_top_of_branch_partials(
         unsigned int & merged_allele_count,
         std::vector<double> & merged_pattern_probs);
 
-// Hash the bits of a fixed battery through the likelihood code and the
-// C library's log, exp and pow. Resume requires matching probes; they can
-// detect arithmetic differences but do not prove that every calculation on
-// another build or CPU would agree.
-std::string get_arithmetic_fingerprint();
+// Hash the bits of a fixed battery through the likelihood code, taking the
+// matrix exponential through `kernel`, and through the C library's log, exp
+// and pow. Resume requires matching probes; they can detect arithmetic
+// differences but do not prove that every calculation on another build or CPU
+// would agree. Kernels that give the same bits give the same fingerprint.
+std::string get_arithmetic_fingerprint(
+        const kernel_dispatch::Kernel & kernel = kernel_dispatch::automatic_kernel());
 
 BiallelicPatternProbabilityMatrix merge_child_partials(
         const std::vector<const BiallelicPatternProbabilityMatrix *>& child_top_partials);

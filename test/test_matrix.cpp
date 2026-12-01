@@ -4,6 +4,16 @@
 #include "catch.hpp"
 #include "ecoevolity/matrix.hpp"
 
+namespace {
+
+// Every kernel expQTtx_patterns() can use here
+std::vector<kernel_dispatch::Kernel> solve_test_kernels() {
+    return kernel_dispatch::available_kernels();
+}
+
+}
+
+
 TEST_CASE("Testing constructors of BiallelicPatternProbabilityMatrix",
         "[BiallelicPatternProbabilityMatrix]") {
 
@@ -326,6 +336,70 @@ TEST_CASE("Testing expQTtx with a shared solve cache matches without",
     }
 }
 
+TEST_CASE("Testing expQTtx_patterns matches expQTtx for each pattern",
+        "[MatrixExponentiator]") {
+
+    SECTION("Testing full and partial lane groups, uncached solves and zero time") {
+        const MatrixExponentiator exponentiator;
+        // allele count, u, v, time: cached; u of 0 and a count over the
+        // memory budget (72) solve uncached; zero time skips the solve
+        const unsigned int ns[] =   {5,   9,   5,   80,  5};
+        const double us[] =         {1.0, 0.8, 0.0, 1.0, 1.0};
+        const double vs[] =         {1.0, 1.4, 1.0, 1.0, 1.0};
+        const double times[] =      {0.1, 0.2, 0.1, 0.1, 0.0};
+
+        for (unsigned int c = 0; c < 5; ++c) {
+            const unsigned int n = ns[c];
+            // 1 to 20 patterns: one partial group, exactly one group, and
+            // full groups followed by a partial one, for every kernel
+            for (const kernel_dispatch::Kernel & kernel : solve_test_kernels()) {
+            for (unsigned int number_of_patterns = 1; number_of_patterns <= 20; ++number_of_patterns) {
+                std::vector<BiallelicPatternProbabilityMatrix> xs;
+                for (unsigned int p = 0; p < number_of_patterns; ++p) {
+                    std::vector<double> probs;
+                    for (unsigned int j = 0; j < (((n + 1) * (n + 2)) / 2) - 1; ++j) {
+                        probs.push_back((double)((j * 7 + p * 3 + c) % 11) / 11.0);
+                    }
+                    xs.push_back(BiallelicPatternProbabilityMatrix(n, probs));
+                }
+                std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+                for (auto & x : xs) {
+                    inputs.push_back(&x);
+                }
+                QMatrixSolveCache cache;
+                std::vector<BiallelicPatternProbabilityMatrix> ys;
+                exponentiator.expQTtx_patterns(n, us[c], vs[c], 0.01, times[c], inputs, cache, ys, kernel);
+                REQUIRE(ys.size() == xs.size());
+                for (unsigned int p = 0; p < xs.size(); ++p) {
+                    const std::vector<double> expected = exponentiator.expQTtx(
+                            n, us[c], vs[c], 0.01, times[c], xs.at(p)).get_pattern_prob_matrix();
+                    const std::vector<double> & got = ys.at(p).get_pattern_prob_matrix();
+                    REQUIRE(ys.at(p).get_allele_count() == n);
+                    REQUIRE(got.size() == expected.size());
+                    REQUIRE(std::memcmp(got.data(), expected.data(), got.size() * sizeof(double)) == 0);
+                }
+            }
+            }
+        }
+    }
+
+    SECTION("Testing inputs that do not fit the batch are rejected") {
+        const MatrixExponentiator exponentiator;
+        QMatrixSolveCache cache;
+        std::vector<BiallelicPatternProbabilityMatrix> ys;
+        const BiallelicPatternProbabilityMatrix three(3, std::vector<double>(9, 0.1));
+        const BiallelicPatternProbabilityMatrix four(4, std::vector<double>(14, 0.1));
+        std::vector<const BiallelicPatternProbabilityMatrix *> mixed = {&three, &four};
+        REQUIRE_THROWS_AS(
+                exponentiator.expQTtx_patterns(3, 1.0, 1.0, 0.01, 0.1, mixed, cache, ys),
+                EcoevolityError);
+        std::vector<const BiallelicPatternProbabilityMatrix *> missing = {&three, nullptr};
+        REQUIRE_THROWS_AS(
+                exponentiator.expQTtx_patterns(3, 1.0, 1.0, 0.01, 0.1, missing, cache, ys),
+                EcoevolityError);
+    }
+}
+
 namespace {
 
 // The exponential as it was computed before the conjugate poles shared one
@@ -485,6 +559,13 @@ TEST_CASE("Testing the conjugate poles of MatrixExponentiator",
                 REQUIRE(same_bits_vector(
                         exponentiator.expQTtx(n, 1.0, 1.0, 0.01, 0.0, x, cache).get_pattern_prob_matrix(),
                         probs));
+                std::vector<const BiallelicPatternProbabilityMatrix *> inputs = {&x, &x, &x, &x, &x};
+                std::vector<BiallelicPatternProbabilityMatrix> ys;
+                exponentiator.expQTtx_patterns(n, 1.0, 1.0, 0.01, 0.0, inputs, cache, ys);
+                REQUIRE(ys.size() == 5);
+                for (const BiallelicPatternProbabilityMatrix & y : ys) {
+                    REQUIRE(same_bits_vector(y.get_pattern_prob_matrix(), probs));
+                }
             }
         }
     }
@@ -503,6 +584,49 @@ TEST_CASE("Testing the conjugate poles of MatrixExponentiator",
                 REQUIRE(same_bits_vector(
                         exponentiator.expQTtx(n, 1.0, 1.0, 0.01, 0.2, x, cache).get_pattern_prob_matrix(),
                         expected));
+            }
+        }
+    }
+
+    SECTION("Testing expQTtx_patterns equals the twelve-solve exponential for every pattern") {
+        const MatrixExponentiator exponentiator;
+        const double us[] =    {1.0, 0.8, 0.0, 1.0};
+        const double vs[] =    {1.0, 1.4, 1.0, 0.0};
+        const double sizes[] = {0.01, 0.5, 0.02, 0.3};
+        const double times[] = {0.1, 0.02, 0.3, 1.7};
+        for (unsigned int n = 1; n <= 80; ++n) {
+            const unsigned int settings = (n <= 12) ? 4 : 1;
+            for (unsigned int s = 0; s < settings; ++s) {
+                // dense and one-hot inputs, 4 + 4 + 3 patterns
+                std::vector<BiallelicPatternProbabilityMatrix> xs;
+                std::vector< std::vector<double> > raw;
+                for (unsigned int round = 0; round < 3; ++round) {
+                    for (const std::vector<double> & probs : conjugate_test_inputs(n)) {
+                        if ((round == 2) && (raw.size() == 11)) {
+                            break;
+                        }
+                        raw.push_back(probs);
+                        xs.push_back(BiallelicPatternProbabilityMatrix(n, probs));
+                    }
+                }
+                std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+                for (auto & x : xs) {
+                    inputs.push_back(&x);
+                }
+                REQUIRE(inputs.size() == 11);
+                std::vector< std::vector<double> > expected;
+                for (unsigned int p = 0; p < 11; ++p) {
+                    expected.push_back(twelve_solve_expQTtx(n, us[s], vs[s], sizes[s], times[s], raw.at(p), nullptr));
+                }
+                for (const kernel_dispatch::Kernel & kernel : solve_test_kernels()) {
+                    QMatrixSolveCache cache;
+                    std::vector<BiallelicPatternProbabilityMatrix> ys;
+                    exponentiator.expQTtx_patterns(n, us[s], vs[s], sizes[s], times[s], inputs, cache, ys, kernel);
+                    REQUIRE(ys.size() == 11);
+                    for (unsigned int p = 0; p < ys.size(); ++p) {
+                        REQUIRE(same_bits_vector(ys.at(p).get_pattern_prob_matrix(), expected.at(p)));
+                    }
+                }
             }
         }
     }
@@ -525,5 +649,204 @@ TEST_CASE("Testing copying BiallelicPatternProbabilityMatrix",
         REQUIRE(m.get_allele_count() == 2);
         REQUIRE(m.get_pattern_prob_matrix() == two.get_pattern_prob_matrix());
         REQUIRE(m.get_pattern_probability(0, 0) == 0.0);
+    }
+}
+
+TEST_CASE("Testing expQTtx_patterns with scratch reused across calls",
+        "[MatrixExponentiator]") {
+
+    SECTION("Testing alternating allele counts and group sizes, bit for bit") {
+        const MatrixExponentiator exponentiator;
+        QMatrixSolveCache cache;
+        // The scratch is sized by the allele count: reused at the same size,
+        // regrown for a larger one, kept for a smaller one
+        const unsigned int ns[] =        {30, 30, 6, 40, 6, 30, 3, 40, 40, 6};
+        const unsigned int patterns[] =  {4,  7,  4, 5,  1, 4,  8, 4,  4,  6};
+        for (const kernel_dispatch::Kernel & kernel : solve_test_kernels()) {
+        for (unsigned int round = 0; round < 10; ++round) {
+            const unsigned int n = ns[round];
+            std::vector<BiallelicPatternProbabilityMatrix> xs;
+            for (unsigned int p = 0; p < patterns[round]; ++p) {
+                std::vector<double> probs;
+                for (unsigned int j = 0; j < (((n + 1) * (n + 2)) / 2) - 1; ++j) {
+                    probs.push_back((double)((j * 5 + p * 3 + round) % 13) / 13.0);
+                }
+                xs.push_back(BiallelicPatternProbabilityMatrix(n, probs));
+            }
+            std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+            for (auto & x : xs) {
+                inputs.push_back(&x);
+            }
+            std::vector<BiallelicPatternProbabilityMatrix> ys;
+            exponentiator.expQTtx_patterns(n, 1.0, 1.0, 0.01, 0.1 + (0.05 * (round % 3)), inputs, cache, ys, kernel);
+            REQUIRE(ys.size() == xs.size());
+            for (unsigned int p = 0; p < xs.size(); ++p) {
+                const std::vector<double> expected = exponentiator.expQTtx(
+                        n, 1.0, 1.0, 0.01, 0.1 + (0.05 * (round % 3)), xs.at(p)).get_pattern_prob_matrix();
+                const std::vector<double> & got = ys.at(p).get_pattern_prob_matrix();
+                REQUIRE(got.size() == expected.size());
+                REQUIRE(std::memcmp(got.data(), expected.data(), got.size() * sizeof(double)) == 0);
+            }
+        }
+        }
+    }
+}
+
+namespace {
+
+// Probabilities of the kinds a pattern can hold: dense in [0, 1], one-hot,
+// with zeros of both signs, tiny, subnormal and huge values, and (when
+// `non_finite`) values that overflow or turn to infinity on the way
+std::vector<double> kernel_test_pattern(unsigned int n, unsigned int kind, unsigned int salt) {
+    const std::size_t size = ((((std::size_t)n + 1) * ((std::size_t)n + 2)) / 2) - 1;
+    std::vector<double> probs(size);
+    for (std::size_t j = 0; j < size; ++j) {
+        const double dense = (double)((j * 13 + salt * 5 + n) % 17) / 17.0;
+        switch (kind % 6) {
+            case 0:
+                probs[j] = dense;
+                break;
+            case 1:
+                probs[j] = (j == ((salt * 7) % size)) ? 1.0 : 0.0;
+                break;
+            case 2:
+                probs[j] = ((j + salt) % 3 == 0) ? -0.0 : ((j % 2 == 0) ? 0.0 : dense);
+                break;
+            case 3:
+                probs[j] = dense * 1e-310;
+                break;
+            case 4:
+                probs[j] = ((j + salt) % 2 == 0) ? dense * 1e300 : -dense * 1e150;
+                break;
+            default:
+                probs[j] = dense - 0.5;
+                break;
+        }
+    }
+    return probs;
+}
+
+}
+
+TEST_CASE("Testing every solve kernel against the scalar solve",
+        "[MatrixExponentiator]") {
+
+    SECTION("Testing allele counts 1 to 80, pattern counts around every lane count, bit for bit") {
+        const MatrixExponentiator exponentiator;
+        const std::vector<kernel_dispatch::Kernel> kernels = solve_test_kernels();
+        const unsigned int counts[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33};
+        const unsigned int max_count = 33;
+        // u, v, population size, time: cached; then u or v of zero and zero
+        // time, which do not use the cache and the kernels
+        const double us[] =    {1.0, 0.8, 2.5, 0.0, 1.0, 1.0};
+        const double vs[] =    {1.0, 1.4, 0.2, 1.0, 0.0, 1.0};
+        const double sizes[] = {0.01, 0.5, 0.003, 0.02, 0.02, 0.02};
+        const double times[] = {0.1, 0.02, 3.0, 0.3, 0.3, 0.0};
+        for (unsigned int n = 1; n <= 80; ++n) {
+            // the first setting for every allele count, the others for a spread
+            const bool spread = (n <= 6) || (n == 12) || (n == 31) || (n == 72) || (n == 73);
+            const unsigned int settings = spread ? 6 : 1;
+            for (unsigned int s = 0; s < settings; ++s) {
+                std::vector<BiallelicPatternProbabilityMatrix> xs;
+                std::vector<std::vector<double> > expected;
+                for (unsigned int p = 0; p < max_count; ++p) {
+                    xs.push_back(BiallelicPatternProbabilityMatrix(n, kernel_test_pattern(n, p + s, p)));
+                    expected.push_back(exponentiator.expQTtx(
+                            n, us[s], vs[s], sizes[s], times[s], xs.back()).get_pattern_prob_matrix());
+                }
+                for (const kernel_dispatch::Kernel & kernel : kernels) {
+                    QMatrixSolveCache cache;
+                    for (unsigned int count : counts) {
+                        std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+                        for (unsigned int p = 0; p < count; ++p) {
+                            inputs.push_back(&xs.at(p));
+                        }
+                        std::vector<BiallelicPatternProbabilityMatrix> ys;
+                        exponentiator.expQTtx_patterns(
+                                n, us[s], vs[s], sizes[s], times[s], inputs, cache, ys, kernel);
+                        REQUIRE(ys.size() == count);
+                        for (unsigned int p = 0; p < count; ++p) {
+                            REQUIRE(ys.at(p).get_allele_count() == n);
+                            REQUIRE(same_bits_vector(ys.at(p).get_pattern_prob_matrix(), expected.at(p)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SECTION("Testing allele counts alternating on one cache, as with missing data") {
+        const MatrixExponentiator exponentiator;
+        for (const kernel_dispatch::Kernel & kernel : solve_test_kernels()) {
+            QMatrixSolveCache cache;
+            const unsigned int ns[] = {9, 4, 9, 20, 4, 2, 20, 9, 1, 20};
+            const unsigned int counts[] = {10, 5, 3, 18, 2, 9, 1, 17, 4, 8};
+            for (unsigned int round = 0; round < 10; ++round) {
+                const unsigned int n = ns[round];
+                std::vector<BiallelicPatternProbabilityMatrix> xs;
+                for (unsigned int p = 0; p < counts[round]; ++p) {
+                    xs.push_back(BiallelicPatternProbabilityMatrix(n, kernel_test_pattern(n, p, round)));
+                }
+                std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+                for (auto & x : xs) {
+                    inputs.push_back(&x);
+                }
+                std::vector<BiallelicPatternProbabilityMatrix> ys;
+                exponentiator.expQTtx_patterns(n, 1.0, 1.0, 0.01, 0.2, inputs, cache, ys, kernel);
+                REQUIRE(ys.size() == xs.size());
+                for (unsigned int p = 0; p < xs.size(); ++p) {
+                    REQUIRE(same_bits_vector(
+                            ys.at(p).get_pattern_prob_matrix(),
+                            exponentiator.expQTtx(n, 1.0, 1.0, 0.01, 0.2, xs.at(p)).get_pattern_prob_matrix()));
+                }
+            }
+        }
+    }
+
+    SECTION("Testing every kernel gives the bits of every other kernel") {
+        // Kernel against kernel, not through the scalar reference: one kernel
+        // built differently from the others (fused, say) shows here
+        const MatrixExponentiator exponentiator;
+        const std::vector<kernel_dispatch::Kernel> kernels = solve_test_kernels();
+        for (unsigned int n : {1u, 2u, 5u, 12u, 33u, 72u}) {
+            std::vector<BiallelicPatternProbabilityMatrix> xs;
+            for (unsigned int p = 0; p < 37; ++p) {
+                xs.push_back(BiallelicPatternProbabilityMatrix(n, kernel_test_pattern(n, p, n)));
+            }
+            std::vector<const BiallelicPatternProbabilityMatrix *> inputs;
+            for (auto & x : xs) {
+                inputs.push_back(&x);
+            }
+            std::vector< std::vector<BiallelicPatternProbabilityMatrix> > results;
+            for (const kernel_dispatch::Kernel & kernel : kernels) {
+                QMatrixSolveCache cache;
+                std::vector<BiallelicPatternProbabilityMatrix> ys;
+                exponentiator.expQTtx_patterns(n, 1.0, 1.0, 0.01, 0.2, inputs, cache, ys, kernel);
+                results.push_back(ys);
+            }
+            for (std::size_t k = 1; k < results.size(); ++k) {
+                for (std::size_t p = 0; p < xs.size(); ++p) {
+                    INFO("kernel " << kernels.at(k).name() << ", " << n << " alleles, pattern " << p);
+                    REQUIRE(same_bits_vector(
+                            results.at(k).at(p).get_pattern_prob_matrix(),
+                            results.at(0).at(p).get_pattern_prob_matrix()));
+                }
+            }
+        }
+    }
+
+    SECTION("Testing the plan of each kernel") {
+        REQUIRE(get_solve_kernel_plan(kernel_dispatch::Kernel::resolve(kernel_dispatch::KernelKind::scalar)).number_of_parts == 0);
+        for (const kernel_dispatch::Kernel & kernel : solve_test_kernels()) {
+            const SolveKernelPlan plan = get_solve_kernel_plan(kernel);
+            REQUIRE((plan.number_of_parts > 0) == (kernel.kind() != kernel_dispatch::KernelKind::scalar));
+            for (unsigned int i = 1; i < plan.number_of_parts; ++i) {
+                REQUIRE(plan.parts[i].lanes < plan.parts[i - 1].lanes);
+            }
+            for (unsigned int i = 0; i < plan.number_of_parts; ++i) {
+                REQUIRE(plan.parts[i].function != nullptr);
+                REQUIRE(plan.parts[i].lanes <= SOLVE_KERNEL_MAX_LANES);
+            }
+        }
     }
 }

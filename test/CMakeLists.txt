@@ -1,3 +1,5 @@
+include(StrictX86Kernels)
+
 # Make sure compiler optimization doesn't bork catch
 set(CMAKE_BUILD_TYPE Debug)
 
@@ -15,6 +17,7 @@ else()
         "${TEST_DIR}/test_checkpoint.cpp"
         "${TEST_DIR}/test_data.cpp"
         "${TEST_DIR}/test_general_tree_settings.cpp"
+        "${TEST_DIR}/test_kernel_dispatch.cpp"
         "${TEST_DIR}/test_math_util.cpp"
         "${TEST_DIR}/test_likelihood.cpp"
         "${TEST_DIR}/test_matrix.cpp"
@@ -42,6 +45,7 @@ endif()
 set(ECOEVOLITY_SOURCES
     "${ECOEVOLITY_SOURCE_DIR}/error.cpp"
     "${ECOEVOLITY_SOURCE_DIR}/matrix.cpp"
+    "${ECOEVOLITY_SOURCE_DIR}/solve_kernels.cpp"
     "${ECOEVOLITY_SOURCE_DIR}/likelihood.cpp"
     "${ECOEVOLITY_SOURCE_DIR}/tree.cpp"
     "${ECOEVOLITY_SOURCE_DIR}/operator_schedule.cpp"
@@ -54,6 +58,9 @@ set(ECOEVOLITY_SOURCES
     "${ECOEVOLITY_SOURCE_DIR}/simphycoeval.cpp"
     "${ECOEVOLITY_SOURCE_DIR}/sumphycoeval.cpp"
     "${ECOEVOLITY_SOURCE_DIR}/data.cpp")
+
+# The sources with vector kernels are compiled as the library compiles them
+ecoevolity_compile_x86_kernels_unfused("${ECOEVOLITY_SOURCE_DIR}/solve_kernels.cpp")
 
 if (BUILD_WITH_THREADS)
     set(TEST_LIBRARIES_TO_LINK ${NCL_LIBRARIES} ${YAML_CPP_LIBRARY} ${CMAKE_THREAD_LIBS_INIT})
