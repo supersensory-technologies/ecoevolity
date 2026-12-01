@@ -68,3 +68,37 @@ differ in the last bits. The flag has to go in `CXX`, because `CMakeLists.txt`
 replaces `CMAKE_CXX_FLAGS`. The same recipe builds v1.1.2, so that a build of
 this code can be compared with the v1.1.2 release; the usage text of the
 script says more.
+
+# Testing phycoeval checkpointing and resuming
+
+The `test-checkpoint-resume.sh` script is an end-to-end test of phycoeval's
+`--checkpoint-every` and `--resume` options. It uses the
+synthetic data and config in `../test/data` (`config-checkpoint-resume.yml`).
+It checks that, for a fixed seed, the state, tree, and operator logs of
+
+-   an uninterrupted run,
+-   a run stopped with `SIGTERM` (and again with `SIGINT`) and resumed,
+-   a run killed with `SIGKILL` after a periodic checkpoint and resumed, and
+-   a run with checkpointing that is sent a `SIGINT` it was started ignoring
+    (and so finishes)
+
+are byte-identical, and (optionally) that a run without the new options is
+byte-identical to the output of a build without the checkpoint code. It also
+checks that a checkpoint interval of less than one sample is refused, that a
+`SIGTERM` that arrives twice in a row (as from GNU `timeout`) stops the run
+once, with a checkpoint, instead of forcing an exit, and,
+on Linux x86-64, that a checkpoint is refused when glibc's FMA or baseline
+versions of `log`, `exp` and `pow` differ. To compare with a build
+without the checkpoint options, build that code in a separate build directory
+(the parent commit, or the upstream `v1.1.2` tag: a plain v1.1.2 build is not
+bit-identical on arm64, where the compiler fuses multiplies and adds, so build
+both with `CXX="g++ -ffp-contract=off"`), and give the script both executables:
+
+    dev-tools/test-checkpoint-resume.sh path/to/build/src/ecoevolity/phycoeval path/to/v1.1.2-build/src/ecoevolity/phycoeval
+
+The script needs `perl` (to start background runs with `SIGINT` set explicitly,
+so that it gives the same result however it was started, e.g., from a job that
+ignores `SIGINT`),
+takes a few minutes, and exits with a non-zero status if any check
+fails. The same behavior is also covered by `test_checkpoint.cpp` in the unit
+test suite.
